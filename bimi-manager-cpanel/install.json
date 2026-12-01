@@ -9,6 +9,6 @@
     "uri": "bimi_manager/index.live.php",
     "featuremanager": 1,
     "feature": "bimi_manager",
-    "description": "Manage BIMI SVG Tiny-PS logos, VMC/CMC certificates, and BIMI DNS TXT records"
+    "description": "Manage BIMI SVG Tiny-PS logos, VMC/CMC certificates, and BIMI DNS TXT records (v1.2.1)"
   }
 ]

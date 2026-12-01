@@ -69,4 +69,12 @@ if [[ ! -f "${WHM_DIR}/index.php" || ! -f "${WHM_DIR}/lib/bootstrap.php" || ! -f
   fi
 fi
 
+# Verify Feature List integration remains enabled after upcp
+CP_PHP="/usr/local/cpanel/3rdparty/bin/php"
+if [[ -x "${CP_PHP}" && -f "${PKG_DIR}/scripts/sync_features.php" ]]; then
+  if ! feat_out="$("${CP_PHP}" "${PKG_DIR}/scripts/sync_features.php" 2>&1)"; then
+    log_msg "ERROR: sync_features failed during postupcp: ${feat_out}"
+  fi
+fi
+
 exit 0

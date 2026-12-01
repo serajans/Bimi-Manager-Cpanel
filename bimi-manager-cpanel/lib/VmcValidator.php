@@ -2,18 +2,26 @@
 declare(strict_types=1);
 
 /**
- * Fetches and strictly verifies BIMI VMC/CMC PEM certificates via OpenSSL:
- * - Requires valid PEM X.509 certificate(s)
- * - Requires non-expired validity dates
- * - Requires SAN DNS match for target domain
+ * Fetches and strictly verifies BIMI VMC/CMC PEM certificates via OpenSSL & X.509 ASN.1 DER:
+ * - Parses PEM certificate chain and validates NotBefore / NotAfter
+ * - Enforces exact or single-label wildcard DNS SAN match
  * - Requires BIMI EKU OID (1.3.6.1.5.5.7.3.31)
- * - Requires PKIX Logotype extension (1.3.6.1.5.5.7.1.12)
- * - Verifies cryptographic signature chain against trusted CA / MVA roots
+ * - Requires PKIX Logotype extension (1.3.6.1.5.5.7.1.12), extracts embedded SVG (raw/gzip) and validates via SvgTinyPsValidator
+ * - Classifies VMC vs CMC via Subject markType OID (1.3.6.1.4.1.53087.1.13) and policy OIDs
+ * - Separates authorized BIMI MVA root trust (/var/cpanel/bimi_manager/vmc-roots.pem) from generic OS CA bundles
+ * - Performs SSRF-safe OCSP / CRL revocation checks and explicitly reports when revocation is unchecked
  */
 class VmcValidator
 {
-    public static function validateUrl(string $url, string $domain, string $lang = 'tr', ?array $caBundlePaths = null): array
-    {
+    public const MVA_ROOTS_PATH = '/var/cpanel/bimi_manager/vmc-roots.pem';
+
+    public static function validateUrl(
+        string $url,
+        string $domain,
+        string $lang = 'tr',
+        ?array $caBundlePaths = null,
+        array $options = []
+    ): array {
         $url = trim($url);
         if ($url === '') {
             return [
@@ -49,14 +57,20 @@ class VmcValidator
             ];
         }
 
-        return self::validatePemContent($resp['body'], $domain, $lang, $caBundlePaths);
+        return self::validatePemContent($resp['body'], $domain, $lang, $caBundlePaths, $options);
     }
 
     /**
-     * @param array<int, string>|null $caBundlePaths Optional explicit CA bundle file paths for trust verification
+     * @param array<int, string>|null $caBundlePaths Explicit MVA CA bundle paths (used when provided; otherwise requires /var/cpanel/bimi_manager/vmc-roots.pem)
+     * @param array<string, mixed> $options Optional controls: check_revocation (bool), http_fn (callable for CRL/OCSP), crl_issuer_pem (string)
      */
-    public static function validatePemContent(string $pem, string $domain, string $lang = 'tr', ?array $caBundlePaths = null): array
-    {
+    public static function validatePemContent(
+        string $pem,
+        string $domain,
+        string $lang = 'tr',
+        ?array $caBundlePaths = null,
+        array $options = []
+    ): array {
         $errors = [];
         $warnings = [];
         $domain = strtolower(rtrim(trim($domain), '.'));
@@ -86,6 +100,8 @@ class VmcValidator
             $errors[] = $lang === 'en' ? 'Failed to parse X.509 certificate.' : 'X.509 sertifikası ayrıştırılamadı.';
             return ['ok' => false, 'status' => 'error', 'errors' => $errors, 'warnings' => $warnings, 'cert' => null];
         }
+
+        $derDetails = X509Asn1Helper::parseX509Details($leafPem);
 
         $now = time();
         $validFrom = (int)($parsed['validFrom_time_t'] ?? 0);
@@ -138,34 +154,69 @@ class VmcValidator
                 : 'Zorunlu BIMI Extended Key Usage OID (1.3.6.1.5.5.7.3.31) bulunamadı. Geçerli bir VMC/CMC sertifikası değil.';
         }
 
-        // PKIX Logotype extension (1.3.6.1.5.5.7.1.12) - mandatory per BIMI VMC/CMC spec
-        $hasLogotype = false;
-        foreach ($extensions as $extKey => $_extVal) {
-            if (strpos((string)$extKey, '1.3.6.1.5.5.7.1.12') !== false || stripos((string)$extKey, 'logotype') !== false) {
-                $hasLogotype = true;
-                break;
+        // PKIX Logotype extension (1.3.6.1.5.5.7.1.12) & embedded SVG verification
+        $hasLogotypeExt = isset($derDetails['extensions']['1.3.6.1.5.5.7.1.12']);
+        if (!$hasLogotypeExt) {
+            foreach ($extensions as $extKey => $_extVal) {
+                if (strpos((string)$extKey, '1.3.6.1.5.5.7.1.12') !== false || stripos((string)$extKey, 'logotype') !== false) {
+                    $hasLogotypeExt = true;
+                    break;
+                }
             }
         }
-        if (!$hasLogotype) {
+
+        $embeddedSvgValid = false;
+        $embeddedSvgSha256 = '';
+        if (!$hasLogotypeExt) {
             $errors[] = $lang === 'en'
                 ? 'Missing required PKIX Logotype extension (1.3.6.1.5.5.7.1.12).'
                 : 'Zorunlu PKIX Logotype uzantısı (1.3.6.1.5.5.7.1.12) bulunamadı.';
+        } else {
+            $logoOctets = (string)($derDetails['extensions']['1.3.6.1.5.5.7.1.12'] ?? '');
+            $logoData = X509Asn1Helper::extractLogotypeSvg($logoOctets);
+            if (!$logoData['found'] || $logoData['svg'] === null) {
+                $errors[] = $lang === 'en'
+                    ? 'PKIX Logotype extension lacks valid embedded SVG logo: ' . $logoData['error']
+                    : 'PKIX Logotype uzantısında geçerli gömülü SVG logosu bulunamadı: ' . $logoData['error'];
+            } else {
+                $svgRes = SvgTinyPsValidator::validate($logoData['svg'], $lang);
+                $embeddedSvgSha256 = (string)($svgRes['info']['sha256'] ?? '');
+                if (!$svgRes['ok']) {
+                    $errors[] = $lang === 'en'
+                        ? 'Embedded certificate SVG logo failed Tiny-PS validation: ' . implode('; ', $svgRes['errors'])
+                        : 'Sertifikaya gömülü SVG logosu Tiny-PS doğrulamasından geçemedi: ' . implode('; ', $svgRes['errors']);
+                } else {
+                    $embeddedSvgValid = true;
+                }
+            }
         }
 
-        // Cryptographic signature & trusted CA chain verification
-        $chainVerified = self::verifyTrustChain($chainPems, $caBundlePaths, $errors, $warnings, $lang);
+        // Separate MVA root verification from generic OS CA trust
+        $trust = self::verifyTrustChains($chainPems, $caBundlePaths, $errors, $warnings, $lang);
 
-        // Detect Mark Type (VMC vs CMC)
-        $markType = 'VMC/CMC';
-        $flatJson = json_encode($parsed) ?: '';
-        if (stripos($flatJson, 'Prior Use') !== false || stripos($flatJson, 'Common Mark') !== false) {
-            $markType = 'CMC';
-        } elseif (stripos($flatJson, 'Registered Mark') !== false || stripos($flatJson, 'Government Mark') !== false) {
-            $markType = 'VMC';
+        // Revocation checking (OCSP + CRL) — always explicit if unchecked
+        $revocation = ['status' => 'unchecked', 'crl_checked' => false, 'ocsp_checked' => false, 'detail' => ''];
+        if (($options['check_revocation'] ?? true) === true) {
+            $revocation = self::checkRevocationStatus($leafPem, $chainPems, $parsed, $derDetails, $trust['mva_bundles'], $options);
+            if ($revocation['status'] === 'revoked') {
+                $errors[] = $lang === 'en'
+                    ? 'Certificate has been REVOKED (' . $revocation['detail'] . ').'
+                    : 'Sertifika İPTAL EDİLMİŞTİR (' . $revocation['detail'] . ').';
+            } elseif ($revocation['status'] !== 'good') {
+                $warnings[] = $lang === 'en'
+                    ? 'Revocation check (CRL/OCSP) could not be completed: ' . $revocation['detail'] . ' Certificate revocation status is unverified.'
+                    : 'Sertifika iptal kontrolü (CRL/OCSP) gerçekleştirilemedi: ' . $revocation['detail'] . ' İptal durumu doğrulanmamış sayılmalıdır.';
+            }
+        } else {
+            $warnings[] = $lang === 'en'
+                ? 'CRL/OCSP revocation check was skipped; revocation status is unverified.'
+                : 'CRL/OCSP iptal kontrolü atlandı; iptal durumu doğrulanmadı.';
         }
 
+        // VMC vs CMC classification via Subject markType OID (1.3.6.1.4.1.53087.1.13) & CertificatePolicies
         $subject = is_array($parsed['subject'] ?? null) ? $parsed['subject'] : [];
         $issuer = is_array($parsed['issuer'] ?? null) ? $parsed['issuer'] : [];
+        $classification = self::classifyMarkCertificate($subject, $derDetails, $extensions, $warnings, $lang);
 
         return [
             'ok' => empty($errors),
@@ -174,7 +225,10 @@ class VmcValidator
             'warnings' => array_values(array_unique($warnings)),
             'cert' => [
                 'chain_count' => count($chainPems),
-                'chain_verified' => $chainVerified,
+                'chain_verified' => $trust['mva_verified'],
+                'mva_verified' => $trust['mva_verified'],
+                'os_ca_verified' => $trust['os_ca_verified'],
+                'has_intermediate' => count($chainPems) > 1,
                 'subject_cn' => (string)($subject['commonName'] ?? $subject['CN'] ?? ''),
                 'subject_o' => (string)($subject['organizationName'] ?? $subject['O'] ?? ''),
                 'issuer_o' => (string)($issuer['organizationName'] ?? $issuer['O'] ?? $issuer['commonName'] ?? $issuer['CN'] ?? ''),
@@ -183,18 +237,30 @@ class VmcValidator
                 'days_remaining' => $daysRemaining,
                 'san_domains' => $sanDomains,
                 'has_bimi_eku' => $hasBimiEku,
-                'has_logotype' => $hasLogotype,
-                'mark_type' => $markType,
+                'has_logotype' => $hasLogotypeExt,
+                'embedded_svg_valid' => $embeddedSvgValid,
+                'embedded_svg_sha256' => $embeddedSvgSha256,
+                'mark_type' => $classification['type'],
+                'mark_type_raw' => $classification['raw'],
+                'policy_oids' => $derDetails['policy_oids'],
+                'revocation_status' => $revocation['status'],
+                'crl_checked' => $revocation['crl_checked'],
+                'ocsp_checked' => $revocation['ocsp_checked'],
             ],
         ];
     }
 
-    private static function verifyTrustChain(array $chainPems, ?array $caBundlePaths, array &$errors, array &$warnings, string $lang): bool
+    /**
+     * Evaluates BIMI MVA roots strictly separately from generic system OS CA bundles.
+     *
+     * @return array{mva_verified:bool,os_ca_verified:bool,mva_bundles:array<int,string>}
+     */
+    private static function verifyTrustChains(array $chainPems, ?array $caBundlePaths, array &$errors, array &$warnings, string $lang): array
     {
         $leaf = @openssl_x509_read($chainPems[0]);
         if ($leaf === false) {
             $errors[] = $lang === 'en' ? 'Could not load leaf certificate resource.' : 'Yaprak sertifika yüklenemedi.';
-            return false;
+            return ['mva_verified' => false, 'os_ca_verified' => false, 'mva_bundles' => []];
         }
 
         // Reject self-signed leaf certificates outright
@@ -204,7 +270,7 @@ class VmcValidator
                 $errors[] = $lang === 'en'
                     ? 'Self-signed certificate rejected; BIMI requires a CA-issued VMC/CMC.'
                     : 'Kendinden imzalı (self-signed) sertifika reddedildi; BIMI için yetkili CA tarafından imzalanmış VMC/CMC gerekir.';
-                return false;
+                return ['mva_verified' => false, 'os_ca_verified' => false, 'mva_bundles' => []];
             }
         }
 
@@ -218,23 +284,18 @@ class VmcValidator
                     $errors[] = $lang === 'en'
                         ? 'Certificate intermediate chain signature check failed at link #' . ($i + 1) . '.'
                         : 'Sertifika ara zincir imza doğrulaması #' . ($i + 1) . ' adımında başarısız oldu.';
-                    return false;
+                    return ['mva_verified' => false, 'os_ca_verified' => false, 'mva_bundles' => []];
                 }
             }
         }
 
-        $caFiles = self::discoverCaBundles($caBundlePaths);
-        if (empty($caFiles)) {
-            $errors[] = $lang === 'en'
-                ? 'No trusted CA root bundle found on system; certificate trust chain could not be verified.'
-                : 'Sistemde güvenilir CA kök sertifika paketi bulunamadı; sertifika güven zinciri doğrulanamadı.';
-            return false;
-        }
-
-        $vmcRootsPath = '/var/cpanel/bimi_manager/vmc-roots.pem';
-        $usingPinnedMvaBundle = (count($caFiles) === 1 && $caFiles[0] === $vmcRootsPath);
         $untrustedTemp = null;
-        $purposeOk = false;
+        $mvaBundles = self::discoverMvaBundles($caBundlePaths);
+        $systemBundles = $caBundlePaths === null ? self::discoverSystemCaBundles() : [];
+
+        $mvaVerified = false;
+        $osCaVerified = false;
+
         try {
             if (count($chainPems) > 1) {
                 $intermediates = implode("\n", array_slice($chainPems, 1)) . "\n";
@@ -244,54 +305,219 @@ class VmcValidator
                 }
             }
 
-            if ($untrustedTemp !== null) {
-                $res = @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $caFiles, $untrustedTemp);
-            } else {
-                $res = @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $caFiles);
+            if (!empty($systemBundles)) {
+                $osRes = $untrustedTemp !== null
+                    ? @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $systemBundles, $untrustedTemp)
+                    : @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $systemBundles);
+                $osCaVerified = ($osRes === true || $osRes === 1);
             }
-            $purposeOk = ($res === true || $res === 1);
+
+            if (!empty($mvaBundles)) {
+                $mvaRes = $untrustedTemp !== null
+                    ? @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $mvaBundles, $untrustedTemp)
+                    : @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $mvaBundles);
+                $mvaVerified = ($mvaRes === true || $mvaRes === 1);
+            }
         } finally {
             if ($untrustedTemp !== null && is_file($untrustedTemp)) {
                 @unlink($untrustedTemp);
             }
         }
 
-        if (!$purposeOk) {
+        if (empty($mvaBundles)) {
             $errors[] = $lang === 'en'
-                ? 'Certificate trust chain verification against trusted CA roots failed (untrusted or incomplete chain).'
-                : 'Sertifika güven zinciri güvenilir CA köklerine karşı doğrulanamadı (güvensiz veya eksik ara zincir).';
-            if ($caBundlePaths === null && !$usingPinnedMvaBundle) {
-                $warnings[] = $lang === 'en'
-                    ? 'Tip: Place authorized BIMI MVA root certificates in ' . $vmcRootsPath . ' for dedicated VMC/CMC root validation.'
-                    : 'İpucu: Özel VMC/CMC kök doğrulaması için yetkili BIMI MVA kök sertifikalarını ' . $vmcRootsPath . ' dosyasına ekleyebilirsiniz.';
-            }
-            return false;
+                ? 'Authorized BIMI MVA root bundle missing (' . self::MVA_ROOTS_PATH . '). Certificate cannot be marked valid without MVA root verification' . ($osCaVerified ? ' (generic OS CA check passed separately).' : '.')
+                : 'Yetkili BIMI MVA kök sertifika paketi bulunamadı (' . self::MVA_ROOTS_PATH . '). MVA kök doğrulaması olmadan sertifika kesin geçerli kabul edilmez' . ($osCaVerified ? ' (genel sistem CA doğrulaması ayrı geçti).' : '.');
+            return ['mva_verified' => false, 'os_ca_verified' => $osCaVerified, 'mva_bundles' => []];
         }
 
-        if ($usingPinnedMvaBundle) {
-            $warnings[] = $lang === 'en'
-                ? 'Note: Chain verified against pinned BIMI MVA root bundle (' . $vmcRootsPath . ').'
-                : 'Not: Zincir sabitlenmiş BIMI MVA kök paketiyle (' . $vmcRootsPath . ') doğrulandı.';
-        } else {
-            $warnings[] = $lang === 'en'
-                ? 'Note: Chain verified against system CA roots; install ' . $vmcRootsPath . ' to pin authorized BIMI MVA roots.'
-                : 'Not: Zincir sistemdeki CA kökleriyle doğrulandı; yalnızca yetkili BIMI MVA köklerini sabitlemek için ' . $vmcRootsPath . ' oluşturabilirsiniz.';
+        if (!$mvaVerified) {
+            $suffix = $osCaVerified
+                ? ($lang === 'en' ? ' (Generic OS CA chain passed, which does NOT authorize a BIMI MVA.)' : ' (Genel sistem CA zinciri geçse bile bu yetkili BIMI MVA kanıtı değildir.)')
+                : '';
+            $errors[] = ($lang === 'en'
+                ? 'Certificate trust chain failed verification against authorized BIMI MVA roots (missing intermediate or untrusted root).'
+                : 'Sertifika güven zinciri yetkili BIMI MVA köklerine karşı doğrulanamadı (eksik ara sertifika veya güvenilmeyen kök).') . $suffix;
+            return ['mva_verified' => false, 'os_ca_verified' => $osCaVerified, 'mva_bundles' => $mvaBundles];
         }
-        return true;
+
+        return ['mva_verified' => true, 'os_ca_verified' => $osCaVerified, 'mva_bundles' => $mvaBundles];
+    }
+
+    /**
+     * Checks OCSP first (if AIA responder URI + issuer cert available), then CRL distribution point.
+     *
+     * @return array{status:string,crl_checked:bool,ocsp_checked:bool,detail:string}
+     */
+    private static function checkRevocationStatus(
+        string $leafPem,
+        array $chainPems,
+        array $parsed,
+        array $derDetails,
+        array $mvaBundles,
+        array $options
+    ): array {
+        $extensions = is_array($parsed['extensions'] ?? null) ? $parsed['extensions'] : [];
+        $ocspUrl = '';
+        $crlUrl = '';
+
+        if (!empty($extensions['authorityInfoAccess']) && preg_match('/OCSP\s*-\s*URI:\s*(https?:\/\/[^\s\r\n]+)/i', (string)$extensions['authorityInfoAccess'], $om)) {
+            $ocspUrl = trim($om[1]);
+        }
+        if (!empty($extensions['crlDistributionPoints']) && preg_match('/URI:\s*(https?:\/\/[^\s\r\n]+)/i', (string)$extensions['crlDistributionPoints'], $cm)) {
+            $crlUrl = trim($cm[1]);
+        }
+
+        if ($ocspUrl === '' && $crlUrl === '') {
+            return ['status' => 'unchecked', 'crl_checked' => false, 'ocsp_checked' => false, 'detail' => 'No OCSP or CRL distribution point present in certificate.'];
+        }
+
+        $issuerPem = (string)($options['crl_issuer_pem'] ?? '');
+        if ($issuerPem === '') {
+            $issuerPem = self::resolveDirectIssuerPem($leafPem, $chainPems, $mvaBundles) ?? '';
+        }
+        if ($issuerPem === '') {
+            return ['status' => 'unchecked', 'crl_checked' => false, 'ocsp_checked' => false, 'detail' => 'Direct issuer certificate unavailable to verify OCSP/CRL signatures.'];
+        }
+
+        $httpFn = $options['http_fn'] ?? static function (string $method, string $url, array $headers, ?string $body): array {
+            return bimi_crl_http_fetch($method, $url, $headers, $body, 524288, 5);
+        };
+        $leafSerialBytes = (string)($derDetails['serial_bytes'] ?? '');
+        $lastDetail = '';
+
+        if ($ocspUrl !== '' && $leafSerialBytes !== '') {
+            $issuerMeta = X509Asn1Helper::parseX509Details($issuerPem);
+            $ocspReq = X509Asn1Helper::buildOcspRequest($leafSerialBytes, $issuerMeta);
+            if ($ocspReq !== null) {
+                $resp = $httpFn('POST', $ocspUrl, ['Content-Type: application/ocsp-request', 'Accept: application/ocsp-response'], $ocspReq);
+                if (!empty($resp['ok']) && !empty($resp['body'])) {
+                    $ocspCheck = X509Asn1Helper::parseAndVerifyOcspResponse((string)$resp['body'], $leafSerialBytes, $issuerPem);
+                    if ($ocspCheck['status'] === 'revoked') {
+                        return ['status' => 'revoked', 'crl_checked' => false, 'ocsp_checked' => true, 'detail' => $ocspCheck['detail']];
+                    }
+                    if ($ocspCheck['status'] === 'good') {
+                        return ['status' => 'good', 'crl_checked' => false, 'ocsp_checked' => true, 'detail' => $ocspCheck['detail']];
+                    }
+                    $lastDetail = $ocspCheck['detail'];
+                } else {
+                    $lastDetail = 'OCSP request failed: ' . ($resp['error'] ?: 'HTTP error');
+                }
+            }
+        }
+
+        if ($crlUrl !== '' && $leafSerialBytes !== '') {
+            $crlRes = $httpFn('GET', $crlUrl, [], null);
+            if (!empty($crlRes['ok']) && !empty($crlRes['body'])) {
+                $crlCheck = X509Asn1Helper::verifyAndCheckCrl((string)$crlRes['body'], $leafSerialBytes, $issuerPem);
+                if ($crlCheck['status'] === 'revoked') {
+                    return ['status' => 'revoked', 'crl_checked' => true, 'ocsp_checked' => false, 'detail' => $crlCheck['detail']];
+                }
+                if ($crlCheck['status'] === 'good') {
+                    return ['status' => 'good', 'crl_checked' => true, 'ocsp_checked' => false, 'detail' => $crlCheck['detail']];
+                }
+                $lastDetail = $crlCheck['detail'];
+            } else {
+                $lastDetail = ($lastDetail !== '' ? $lastDetail . '; ' : '') . 'CRL fetch failed: ' . ($crlRes['error'] ?: 'HTTP error');
+            }
+        }
+
+        return ['status' => 'unchecked', 'crl_checked' => false, 'ocsp_checked' => false, 'detail' => $lastDetail ?: 'Revocation responder unreachable.'];
+    }
+
+    private static function resolveDirectIssuerPem(string $leafPem, array $chainPems, array $mvaBundles): ?string
+    {
+        if (count($chainPems) > 1) {
+            return $chainPems[1];
+        }
+        $leaf = @openssl_x509_read($leafPem);
+        if ($leaf === false || !function_exists('openssl_x509_verify')) {
+            return null;
+        }
+        foreach ($mvaBundles as $bundlePath) {
+            $content = @file_get_contents($bundlePath);
+            if (!is_string($content)) {
+                continue;
+            }
+            preg_match_all('/-----BEGIN CERTIFICATE-----\s+.+?\s+-----END CERTIFICATE-----/s', $content, $certs);
+            foreach (($certs[0] ?? []) as $candPem) {
+                $cand = @openssl_x509_read($candPem);
+                $pub = $cand !== false ? @openssl_pkey_get_public($cand) : false;
+                if ($pub !== false && @openssl_x509_verify($leaf, $pub) === 1) {
+                    return $candPem;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Classifies VMC vs CMC strictly via BIMI Subject OID 1.3.6.1.4.1.53087.1.13 (markType)
+     * and policy OIDs rather than free-text search across the entire certificate dump.
+     *
+     * @return array{type:string,raw:string}
+     */
+    private static function classifyMarkCertificate(array $subject, array $derDetails, array $extensions, array &$warnings, string $lang): array
+    {
+        $markRaw = trim((string)(
+            $derDetails['subject_oids']['1.3.6.1.4.1.53087.1.13']
+            ?? $subject['1.3.6.1.4.1.53087.1.13']
+            ?? $subject['markType']
+            ?? ''
+        ));
+
+        $markNorm = strtolower($markRaw);
+        if ($markNorm !== '') {
+            if (strpos($markNorm, 'prior use') !== false || strpos($markNorm, 'modified registered') !== false || strpos($markNorm, 'common mark') !== false) {
+                return ['type' => 'CMC', 'raw' => $markRaw];
+            }
+            if (strpos($markNorm, 'registered mark') !== false || strpos($markNorm, 'government mark') !== false) {
+                return ['type' => 'VMC', 'raw' => $markRaw];
+            }
+        }
+
+        // Secondary signal: certificatePolicies BIMI OIDs if markType was formatted differently
+        $polText = strtolower((string)($extensions['certificatePolicies'] ?? ''));
+        $policyOids = $derDetails['policy_oids'] ?? [];
+        $hasBimiPolicyArc = false;
+        foreach ($policyOids as $poid) {
+            if (bimi_starts_with($poid, '1.3.6.1.4.1.53087.')) {
+                $hasBimiPolicyArc = true;
+                break;
+            }
+        }
+        if ($markNorm === '' && ($hasBimiPolicyArc || strpos($polText, '1.3.6.1.4.1.53087') !== false)) {
+            $warnings[] = $lang === 'en'
+                ? 'Subject markType OID (1.3.6.1.4.1.53087.1.13) was not found; exact VMC/CMC classification is indeterminate.'
+                : 'Sertifika Subject alanında markType OID (1.3.6.1.4.1.53087.1.13) bulunamadı; VMC/CMC ayrımı kesin belirlenemedi.';
+            return ['type' => 'VMC/CMC', 'raw' => ''];
+        }
+
+        if ($markNorm === '') {
+            $warnings[] = $lang === 'en'
+                ? 'Missing BIMI Subject markType OID (1.3.6.1.4.1.53087.1.13); confirm certificate carries valid VMC or CMC profile OIDs.'
+                : 'Sertifikada BIMI markType OID (1.3.6.1.4.1.53087.1.13) eksik; geçerli bir VMC/CMC profili olduğundan emin olun.';
+        }
+
+        return ['type' => 'VMC/CMC', 'raw' => $markRaw];
     }
 
     /**
      * @return array<int, string>
      */
-    private static function discoverCaBundles(?array $override = null): array
+    private static function discoverMvaBundles(?array $override = null): array
     {
         if ($override !== null) {
             return array_values(array_filter($override, [self::class, 'isReadableBundle']));
         }
-        $vmcRoots = '/var/cpanel/bimi_manager/vmc-roots.pem';
-        if (self::isReadableBundle($vmcRoots)) {
-            return [$vmcRoots];
-        }
+        return self::isReadableBundle(self::MVA_ROOTS_PATH) ? [self::MVA_ROOTS_PATH] : [];
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private static function discoverSystemCaBundles(): array
+    {
         $candidates = [
             '/etc/pki/tls/certs/ca-bundle.crt',
             '/etc/ssl/certs/ca-bundle.crt',

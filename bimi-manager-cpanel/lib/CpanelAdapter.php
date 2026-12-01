@@ -267,7 +267,11 @@ class CpanelAdapter implements AdapterInterface
 
         $matchingIndices = [];
         foreach ($parsed['records'] as $rec) {
-            if ($rec['record_type'] === 'TXT' && $rec['fqdn'] === $targetFqdn && $rec['line_index'] >= 0) {
+            if ($rec['record_type'] === 'TXT'
+                && $rec['fqdn'] === $targetFqdn
+                && $rec['line_index'] >= 0
+                && DnsZoneHelper::isBimiTxtRecord((string)($rec['value'] ?? ''))
+            ) {
                 $matchingIndices[] = $rec['line_index'];
             }
         }
@@ -306,20 +310,12 @@ class CpanelAdapter implements AdapterInterface
             return ['ok' => true, 'action' => $action, 'message' => 'Local DNS zone updated (' . $targetFqdn . ').'];
         }
 
-        // Fallback to legacy ZoneEdit API2 ONLY if mass_edit_zone failed and record did not exist
+        // Fallback to legacy ZoneEdit API2 ONLY when DNS::mass_edit_zone itself is unavailable/unsupported
         $errText = implode('; ', $res['errors']);
-        if (empty($matchingIndices) && stripos($errText, 'unknown') !== false) {
-            $api2Res = $this->callApi2('ZoneEdit', 'add_zone_record', [
-                'domain' => $zone,
-                'name' => $relDname,
-                'type' => 'TXT',
-                'txtdata' => $txtValue,
-                'ttl' => $ttl,
-                'class' => 'IN',
-            ]);
-            $first = $api2Res['data'][0]['result'] ?? [];
-            if (is_array($first) && (string)($first['status'] ?? '0') === '1') {
-                return ['ok' => true, 'action' => 'created', 'message' => 'Local DNS zone updated via ZoneEdit (' . $targetFqdn . ').'];
+        if (self::isUnsupportedMassEditError($errText)) {
+            $legacyRes = $this->legacyZoneEditUpsert($zone, $relDname, $targetFqdn, $txtValue, $ttl);
+            if ($legacyRes !== null) {
+                return $legacyRes;
             }
         }
 
@@ -342,7 +338,11 @@ class CpanelAdapter implements AdapterInterface
 
         $removeIndices = [];
         foreach ($parsed['records'] as $rec) {
-            if ($rec['record_type'] === 'TXT' && $rec['fqdn'] === $targetFqdn && $rec['line_index'] >= 0) {
+            if ($rec['record_type'] === 'TXT'
+                && $rec['fqdn'] === $targetFqdn
+                && $rec['line_index'] >= 0
+                && DnsZoneHelper::isBimiTxtRecord((string)($rec['value'] ?? ''))
+            ) {
                 $removeIndices[] = $rec['line_index'];
             }
         }
@@ -361,7 +361,124 @@ class CpanelAdapter implements AdapterInterface
         if ($res['ok']) {
             return ['ok' => true, 'message' => 'Deleted BIMI TXT record (' . $targetFqdn . ').'];
         }
-        return ['ok' => false, 'message' => 'Failed to delete BIMI TXT record: ' . implode('; ', $res['errors'])];
+
+        $errText = implode('; ', $res['errors']);
+        if (self::isUnsupportedMassEditError($errText)) {
+            $legacyRes = $this->legacyZoneEditDelete($parsed['zone'], $targetFqdn);
+            if ($legacyRes !== null) {
+                return $legacyRes;
+            }
+        }
+
+        return ['ok' => false, 'message' => 'Failed to delete BIMI TXT record: ' . ($errText !== '' ? $errText : 'Unknown error')];
+    }
+
+    private static function isUnsupportedMassEditError(string $errText): bool
+    {
+        if ($errText === '') {
+            return false;
+        }
+        return (bool)preg_match('/(?:unknown\s+(?:module|function|command)|failed\s+to\s+load\s+module|does\s+not\s+exist|not\s+supported)/i', $errText)
+            && stripos($errText, 'serial') === false
+            && stripos($errText, 'permission') === false;
+    }
+
+    /**
+     * Controlled legacy ZoneEdit API2 upsert using ZoneEdit::fetchzone line numbers.
+     */
+    private function legacyZoneEditUpsert(string $zone, string $relDname, string $targetFqdn, string $txtValue, int $ttl): ?array
+    {
+        $fetch = $this->callApi2('ZoneEdit', 'fetchzone', ['domain' => $zone]);
+        if (!$fetch['ok'] || !is_array($fetch['data'])) {
+            return null;
+        }
+        $rows = $fetch['data'][0]['record'] ?? $fetch['data'];
+        if (!is_array($rows)) {
+            return null;
+        }
+        $norm = DnsZoneHelper::normalizeLegacyZoneRows($rows, $zone);
+        $bimiLines = [];
+        foreach ($norm['records'] as $rec) {
+            if ($rec['record_type'] === 'TXT'
+                && $rec['fqdn'] === $targetFqdn
+                && $rec['line_index'] > 0
+                && DnsZoneHelper::isBimiTxtRecord((string)($rec['value'] ?? ''))
+            ) {
+                $bimiLines[] = $rec['line_index'];
+            }
+        }
+
+        if (!empty($bimiLines)) {
+            $editLine = $bimiLines[0];
+            $editRes = $this->callApi2('ZoneEdit', 'edit_zone_record', [
+                'domain' => $zone,
+                'line' => $editLine,
+                'name' => $relDname,
+                'type' => 'TXT',
+                'txtdata' => $txtValue,
+                'ttl' => $ttl,
+                'class' => 'IN',
+            ]);
+            $first = $editRes['data'][0]['result'] ?? $editRes['data'][0] ?? [];
+            $ok = $editRes['ok'] && (!is_array($first) || !array_key_exists('status', $first) || (int)$first['status'] === 1);
+            if (!$ok) {
+                return ['ok' => false, 'action' => 'error', 'message' => 'Legacy ZoneEdit update failed.'];
+            }
+            $dups = array_slice($bimiLines, 1);
+            rsort($dups);
+            foreach ($dups as $dupLine) {
+                $this->callApi2('ZoneEdit', 'remove_zone_record', ['domain' => $zone, 'line' => $dupLine]);
+            }
+            return ['ok' => true, 'action' => 'updated', 'message' => 'Local DNS zone updated via ZoneEdit (' . $targetFqdn . ').'];
+        }
+
+        $api2Res = $this->callApi2('ZoneEdit', 'add_zone_record', [
+            'domain' => $zone,
+            'name' => $relDname,
+            'type' => 'TXT',
+            'txtdata' => $txtValue,
+            'ttl' => $ttl,
+            'class' => 'IN',
+        ]);
+        $first = $api2Res['data'][0]['result'] ?? [];
+        if (is_array($first) && (string)($first['status'] ?? '0') === '1') {
+            return ['ok' => true, 'action' => 'created', 'message' => 'Local DNS zone updated via ZoneEdit (' . $targetFqdn . ').'];
+        }
+        return null;
+    }
+
+    private function legacyZoneEditDelete(string $zone, string $targetFqdn): ?array
+    {
+        $fetch = $this->callApi2('ZoneEdit', 'fetchzone', ['domain' => $zone]);
+        if (!$fetch['ok'] || !is_array($fetch['data'])) {
+            return null;
+        }
+        $rows = $fetch['data'][0]['record'] ?? $fetch['data'];
+        if (!is_array($rows)) {
+            return null;
+        }
+        $norm = DnsZoneHelper::normalizeLegacyZoneRows($rows, $zone);
+        $bimiLines = [];
+        foreach ($norm['records'] as $rec) {
+            if ($rec['record_type'] === 'TXT'
+                && $rec['fqdn'] === $targetFqdn
+                && $rec['line_index'] > 0
+                && DnsZoneHelper::isBimiTxtRecord((string)($rec['value'] ?? ''))
+            ) {
+                $bimiLines[] = $rec['line_index'];
+            }
+        }
+        if (empty($bimiLines)) {
+            return ['ok' => false, 'message' => 'No matching BIMI TXT record found in legacy ZoneEdit (' . $targetFqdn . ').'];
+        }
+        rsort($bimiLines);
+        foreach ($bimiLines as $line) {
+            $rm = $this->callApi2('ZoneEdit', 'remove_zone_record', ['domain' => $zone, 'line' => $line]);
+            if (!$rm['ok']) {
+                return ['ok' => false, 'message' => 'Legacy ZoneEdit removal failed at line ' . $line . '.'];
+            }
+        }
+        return ['ok' => true, 'message' => 'Deleted BIMI TXT record via ZoneEdit (' . $targetFqdn . ').'];
     }
 
     public function saveLogoFile(string $domain, string $relativeDir, string $filename, string $svgContent): array

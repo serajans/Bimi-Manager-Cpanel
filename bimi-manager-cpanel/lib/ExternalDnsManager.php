@@ -114,6 +114,85 @@ class ExternalDnsManager
         return null;
     }
 
+    private function extractApiError(array $res, array $cfg, string $default): string
+    {
+        $json = json_decode((string)($res['body'] ?? ''), true);
+        if (is_array($json)) {
+            if (!empty($json['errors'][0]['message'])) {
+                return self::sanitizeError((string)$json['errors'][0]['message'], $cfg);
+            }
+            if (!empty($json['message'])) {
+                return self::sanitizeError((string)$json['message'], $cfg);
+            }
+            if (!empty($json['error']['message'])) {
+                return self::sanitizeError((string)$json['error']['message'], $cfg);
+            }
+            if (!empty($json['error']) && is_string($json['error'])) {
+                return self::sanitizeError($json['error'], $cfg);
+            }
+            if (!empty($json['Message'])) {
+                return self::sanitizeError((string)$json['Message'], $cfg);
+            }
+        }
+        $err = trim((string)($res['error'] ?? ''));
+        if ($err !== '') {
+            return self::sanitizeError($err, $cfg);
+        }
+        $status = (int)($res['status'] ?? 0);
+        return $status > 0 ? ($default . ' (HTTP ' . $status . ')') : $default;
+    }
+
+    /**
+     * Strictly verifies that a DNS record is TXT at the exact target name AND contains valid BIMI syntax.
+     * Non-BIMI TXT records (e.g., verification tokens) are never touched or deleted.
+     */
+    private static function isMatchingBimiRecord(array $rec, string $expectedName, string $valueKey, ?int $numericTxtType = null): bool
+    {
+        if ($numericTxtType !== null) {
+            if ((int)($rec['Type'] ?? -1) !== $numericTxtType) {
+                return false;
+            }
+            $name = strtolower(rtrim((string)($rec['Name'] ?? ''), '.'));
+        } else {
+            if (strtoupper((string)($rec['type'] ?? 'TXT')) !== 'TXT') {
+                return false;
+            }
+            $name = strtolower(rtrim((string)($rec['name'] ?? ''), '.'));
+        }
+        if ($name !== strtolower(rtrim($expectedName, '.'))) {
+            return false;
+        }
+        return DnsZoneHelper::isBimiTxtRecord((string)($rec[$valueKey] ?? ''));
+    }
+
+    /**
+     * @return array{ok:bool,records:array<int,array<string,mixed>>,error:string}
+     */
+    private function listCloudflareTxtRecords(string $zoneId, string $fqdn, array $headers, array $cfg): array
+    {
+        $all = [];
+        for ($page = 1; $page <= 50; $page++) {
+            $url = 'https://api.cloudflare.com/client/v4/zones/' . rawurlencode($zoneId)
+                . '/dns_records?type=TXT&name=' . rawurlencode($fqdn) . '&per_page=100&page=' . $page;
+            $res = ($this->httpFn)('GET', $url, $headers, null);
+            $json = json_decode((string)$res['body'], true);
+            if (!$res['ok'] || !is_array($json) || empty($json['success'])) {
+                return ['ok' => false, 'records' => [], 'error' => $this->extractApiError($res, $cfg, 'Cloudflare DNS list failed')];
+            }
+            $batch = is_array($json['result'] ?? null) ? $json['result'] : [];
+            foreach ($batch as $rec) {
+                if (is_array($rec)) {
+                    $all[] = $rec;
+                }
+            }
+            $totalPages = (int)($json['result_info']['total_pages'] ?? 1);
+            if ($page >= max(1, $totalPages) || empty($batch)) {
+                break;
+            }
+        }
+        return ['ok' => true, 'records' => $all, 'error' => ''];
+    }
+
     private function cloudflareUpsert(array $cfg, string $domain, string $fqdn, string $txtValue, int $ttl): array
     {
         if (empty($cfg['api_token'])) {
@@ -124,16 +203,15 @@ class ExternalDnsManager
             return ['ok' => false, 'message' => 'Cloudflare zone not found for ' . $domain];
         }
         $headers = $this->cfHeaders($cfg);
-        $listUrl = 'https://api.cloudflare.com/client/v4/zones/' . rawurlencode($zone['id']) . '/dns_records?type=TXT&name=' . rawurlencode($fqdn) . '&per_page=100';
-        $listRes = ($this->httpFn)('GET', $listUrl, $headers, null);
-        $listJson = json_decode($listRes['body'], true);
+        $listed = $this->listCloudflareTxtRecords($zone['id'], $fqdn, $headers, $cfg);
+        if (!$listed['ok']) {
+            return ['ok' => false, 'message' => 'Cloudflare lookup failed: ' . $listed['error']];
+        }
 
         $existingIds = [];
-        if (!empty($listJson['success']) && is_array($listJson['result'] ?? null)) {
-            foreach ($listJson['result'] as $rec) {
-                if (!empty($rec['id'])) {
-                    $existingIds[] = (string)$rec['id'];
-                }
+        foreach ($listed['records'] as $rec) {
+            if (!empty($rec['id']) && self::isMatchingBimiRecord($rec, $fqdn, 'content')) {
+                $existingIds[] = (string)$rec['id'];
             }
         }
 
@@ -149,15 +227,21 @@ class ExternalDnsManager
         } else {
             $res = ($this->httpFn)('POST', 'https://api.cloudflare.com/client/v4/zones/' . rawurlencode($zone['id']) . '/dns_records', $headers, $body);
         }
-        $json = json_decode($res['body'], true);
-        if (!empty($json['success'])) {
+        $json = json_decode((string)$res['body'], true);
+        if ($res['ok'] && is_array($json) && !empty($json['success'])) {
             $dupsCleaned = 0;
+            $dupErrors = 0;
             foreach (array_slice($existingIds, 1) as $dupId) {
                 $del = ($this->httpFn)('DELETE', 'https://api.cloudflare.com/client/v4/zones/' . rawurlencode($zone['id']) . '/dns_records/' . rawurlencode($dupId), $headers, null);
-                $dj = json_decode($del['body'], true);
-                if (!empty($dj['success'])) {
+                $dj = json_decode((string)$del['body'], true);
+                if ($del['ok'] && is_array($dj) && !empty($dj['success'])) {
                     $dupsCleaned++;
+                } else {
+                    $dupErrors++;
                 }
+            }
+            if ($dupErrors > 0) {
+                return ['ok' => false, 'message' => 'Cloudflare BIMI TXT updated but failed to remove ' . $dupErrors . ' duplicate BIMI record(s).'];
             }
             $msg = 'Cloudflare BIMI TXT synced (' . $fqdn . ').';
             if ($dupsCleaned > 0) {
@@ -165,8 +249,7 @@ class ExternalDnsManager
             }
             return ['ok' => true, 'message' => $msg];
         }
-        $err = $json['errors'][0]['message'] ?? ($res['error'] ?: 'Cloudflare API error');
-        return ['ok' => false, 'message' => 'Cloudflare sync failed: ' . self::sanitizeError((string)$err, $cfg)];
+        return ['ok' => false, 'message' => 'Cloudflare sync failed: ' . $this->extractApiError($res, $cfg, 'Cloudflare API error')];
     }
 
     private function cloudflareDelete(array $cfg, string $domain, string $fqdn): array
@@ -179,21 +262,31 @@ class ExternalDnsManager
             return ['ok' => false, 'message' => 'Cloudflare zone not found for ' . $domain];
         }
         $headers = $this->cfHeaders($cfg);
-        $listUrl = 'https://api.cloudflare.com/client/v4/zones/' . rawurlencode($zone['id']) . '/dns_records?type=TXT&name=' . rawurlencode($fqdn) . '&per_page=100';
-        $listJson = json_decode(($this->httpFn)('GET', $listUrl, $headers, null)['body'], true);
-        $deleted = 0;
-        foreach (($listJson['result'] ?? []) as $rec) {
-            if (!empty($rec['id'])) {
-                $del = ($this->httpFn)('DELETE', 'https://api.cloudflare.com/client/v4/zones/' . rawurlencode($zone['id']) . '/dns_records/' . rawurlencode((string)$rec['id']), $headers, null);
-                $dj = json_decode($del['body'], true);
-                if (!empty($dj['success'])) {
-                    $deleted++;
-                }
+        $listed = $this->listCloudflareTxtRecords($zone['id'], $fqdn, $headers, $cfg);
+        if (!$listed['ok']) {
+            return ['ok' => false, 'message' => 'Cloudflare lookup failed: ' . $listed['error']];
+        }
+
+        $targetIds = [];
+        foreach ($listed['records'] as $rec) {
+            if (!empty($rec['id']) && self::isMatchingBimiRecord($rec, $fqdn, 'content')) {
+                $targetIds[] = (string)$rec['id'];
             }
         }
-        return $deleted > 0
-            ? ['ok' => true, 'message' => 'Deleted BIMI TXT record from Cloudflare (' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'No matching BIMI TXT record found on Cloudflare.'];
+        if (empty($targetIds)) {
+            return ['ok' => false, 'message' => 'No matching BIMI TXT record found on Cloudflare.'];
+        }
+
+        $deleted = 0;
+        foreach ($targetIds as $recId) {
+            $del = ($this->httpFn)('DELETE', 'https://api.cloudflare.com/client/v4/zones/' . rawurlencode($zone['id']) . '/dns_records/' . rawurlencode($recId), $headers, null);
+            $dj = json_decode((string)$del['body'], true);
+            if (!$del['ok'] || !is_array($dj) || empty($dj['success'])) {
+                return ['ok' => false, 'message' => 'Cloudflare delete failed: ' . $this->extractApiError($del, $cfg, 'Delete failed')];
+            }
+            $deleted++;
+        }
+        return ['ok' => true, 'message' => 'Deleted ' . $deleted . ' BIMI TXT record(s) from Cloudflare (' . $fqdn . ').'];
     }
 
     private function findHetznerZone(array $cfg, string $domain): ?array
@@ -201,8 +294,8 @@ class ExternalDnsManager
         $headers = ['Auth-API-Token: ' . trim((string)$cfg['api_token']), 'Content-Type: application/json'];
         foreach (DnsZoneHelper::candidateZones($domain) as $cand) {
             $res = ($this->httpFn)('GET', 'https://dns.hetzner.com/api/v1/zones?name=' . rawurlencode($cand['zone']), $headers, null);
-            $json = json_decode($res['body'], true);
-            if (!empty($json['zones'][0]['id'])) {
+            $json = json_decode((string)$res['body'], true);
+            if ($res['ok'] && !empty($json['zones'][0]['id'])) {
                 return ['id' => (string)$json['zones'][0]['id'], 'name' => (string)$json['zones'][0]['name']];
             }
         }
@@ -210,15 +303,18 @@ class ExternalDnsManager
     }
 
     /**
-     * @return array<int, array<string, mixed>>
+     * @return array{ok:bool,records:array<int, array<string, mixed>>,error:string}
      */
-    private function listHetznerRecords(string $zoneId, array $headers): array
+    private function listHetznerRecords(string $zoneId, array $headers, array $cfg): array
     {
         $all = [];
         for ($page = 1; $page <= 50; $page++) {
             $url = 'https://dns.hetzner.com/api/v1/records?zone_id=' . rawurlencode($zoneId) . '&page=' . $page . '&per_page=100';
             $res = ($this->httpFn)('GET', $url, $headers, null);
-            $json = json_decode($res['body'], true);
+            $json = json_decode((string)$res['body'], true);
+            if (!$res['ok'] || !is_array($json)) {
+                return ['ok' => false, 'records' => [], 'error' => $this->extractApiError($res, $cfg, 'Hetzner records lookup failed')];
+            }
             $batch = is_array($json['records'] ?? null) ? $json['records'] : [];
             if (empty($batch)) {
                 break;
@@ -245,7 +341,7 @@ class ExternalDnsManager
                 break;
             }
         }
-        return $all;
+        return ['ok' => true, 'records' => $all, 'error' => ''];
     }
 
     private function hetznerUpsert(array $cfg, string $domain, string $fqdn, string $txtValue, int $ttl): array
@@ -258,10 +354,15 @@ class ExternalDnsManager
             return ['ok' => false, 'message' => 'Hetzner DNS zone not found for ' . $domain];
         }
         $headers = ['Auth-API-Token: ' . trim((string)$cfg['api_token']), 'Content-Type: application/json'];
+        $listed = $this->listHetznerRecords($zone['id'], $headers, $cfg);
+        if (!$listed['ok']) {
+            return ['ok' => false, 'message' => 'Hetzner lookup failed: ' . $listed['error']];
+        }
+
         $relName = self::relativeToZone($fqdn, $zone['name']);
         $matchedIds = [];
-        foreach ($this->listHetznerRecords($zone['id'], $headers) as $rec) {
-            if (strtoupper((string)($rec['type'] ?? '')) === 'TXT' && strtolower((string)($rec['name'] ?? '')) === $relName && !empty($rec['id'])) {
+        foreach ($listed['records'] as $rec) {
+            if (!empty($rec['id']) && self::isMatchingBimiRecord($rec, $relName, 'value')) {
                 $matchedIds[] = (string)$rec['id'];
             }
         }
@@ -277,13 +378,17 @@ class ExternalDnsManager
         } else {
             $res = ($this->httpFn)('POST', 'https://dns.hetzner.com/api/v1/records', $headers, $body);
         }
-        if ($res['ok']) {
+        $json = json_decode((string)$res['body'], true);
+        if ($res['ok'] && (is_array($json) || trim((string)$res['body']) === '') && empty($json['error'])) {
             foreach (array_slice($matchedIds, 1) as $dupId) {
-                ($this->httpFn)('DELETE', 'https://dns.hetzner.com/api/v1/records/' . rawurlencode($dupId), $headers, null);
+                $del = ($this->httpFn)('DELETE', 'https://dns.hetzner.com/api/v1/records/' . rawurlencode($dupId), $headers, null);
+                if (!$del['ok']) {
+                    return ['ok' => false, 'message' => 'Hetzner BIMI TXT updated but failed to remove duplicate record: ' . $this->extractApiError($del, $cfg, 'Delete failed')];
+                }
             }
             return ['ok' => true, 'message' => 'Hetzner DNS BIMI TXT synced (' . $fqdn . ').'];
         }
-        return ['ok' => false, 'message' => 'Hetzner sync failed: ' . self::sanitizeError((string)$res['error'], $cfg)];
+        return ['ok' => false, 'message' => 'Hetzner sync failed: ' . $this->extractApiError($res, $cfg, 'Hetzner API error')];
     }
 
     private function hetznerDelete(array $cfg, string $domain, string $fqdn): array
@@ -296,19 +401,31 @@ class ExternalDnsManager
             return ['ok' => false, 'message' => 'Hetzner DNS zone not found for ' . $domain];
         }
         $headers = ['Auth-API-Token: ' . trim((string)$cfg['api_token'])];
+        $listed = $this->listHetznerRecords($zone['id'], $headers, $cfg);
+        if (!$listed['ok']) {
+            return ['ok' => false, 'message' => 'Hetzner lookup failed: ' . $listed['error']];
+        }
+
         $relName = self::relativeToZone($fqdn, $zone['name']);
-        $deleted = 0;
-        foreach ($this->listHetznerRecords($zone['id'], $headers) as $rec) {
-            if (strtoupper((string)($rec['type'] ?? '')) === 'TXT' && strtolower((string)($rec['name'] ?? '')) === $relName && !empty($rec['id'])) {
-                $r = ($this->httpFn)('DELETE', 'https://dns.hetzner.com/api/v1/records/' . rawurlencode((string)$rec['id']), $headers, null);
-                if ($r['ok']) {
-                    $deleted++;
-                }
+        $targetIds = [];
+        foreach ($listed['records'] as $rec) {
+            if (!empty($rec['id']) && self::isMatchingBimiRecord($rec, $relName, 'value')) {
+                $targetIds[] = (string)$rec['id'];
             }
         }
-        return $deleted > 0
-            ? ['ok' => true, 'message' => 'Deleted BIMI TXT from Hetzner DNS (' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'No matching BIMI TXT record found on Hetzner DNS.'];
+        if (empty($targetIds)) {
+            return ['ok' => false, 'message' => 'No matching BIMI TXT record found on Hetzner DNS.'];
+        }
+
+        $deleted = 0;
+        foreach ($targetIds as $recId) {
+            $r = ($this->httpFn)('DELETE', 'https://dns.hetzner.com/api/v1/records/' . rawurlencode($recId), $headers, null);
+            if (!$r['ok']) {
+                return ['ok' => false, 'message' => 'Hetzner delete failed: ' . $this->extractApiError($r, $cfg, 'Delete failed')];
+            }
+            $deleted++;
+        }
+        return ['ok' => true, 'message' => 'Deleted ' . $deleted . ' BIMI TXT record(s) from Hetzner DNS (' . $fqdn . ').'];
     }
 
     private function findDoZone(array $cfg, string $domain): ?string
@@ -324,16 +441,19 @@ class ExternalDnsManager
     }
 
     /**
-     * @return array<int, array<string, mixed>>
+     * @return array{ok:bool,records:array<int, array<string, mixed>>,error:string}
      */
-    private function listDigitalOceanTxtRecords(string $zone, string $fqdn, array $headers): array
+    private function listDigitalOceanTxtRecords(string $zone, string $fqdn, array $headers, array $cfg): array
     {
         $all = [];
         $url = 'https://api.digitalocean.com/v2/domains/' . rawurlencode($zone)
             . '/records?type=TXT&name=' . rawurlencode(rtrim($fqdn, '.')) . '&per_page=200';
         for ($pageCount = 0; $url !== '' && $pageCount < 50; $pageCount++) {
             $res = ($this->httpFn)('GET', $url, $headers, null);
-            $json = json_decode($res['body'], true);
+            $json = json_decode((string)$res['body'], true);
+            if (!$res['ok'] || !is_array($json)) {
+                return ['ok' => false, 'records' => [], 'error' => $this->extractApiError($res, $cfg, 'DigitalOcean lookup failed')];
+            }
             $batch = is_array($json['domain_records'] ?? null) ? $json['domain_records'] : [];
             foreach ($batch as $rec) {
                 if (is_array($rec)) {
@@ -343,7 +463,7 @@ class ExternalDnsManager
             $next = (string)($json['links']['pages']['next'] ?? '');
             $url = ($next !== '' && bimi_starts_with($next, 'https://api.digitalocean.com/')) ? $next : '';
         }
-        return $all;
+        return ['ok' => true, 'records' => $all, 'error' => ''];
     }
 
     private function digitaloceanUpsert(array $cfg, string $domain, string $fqdn, string $txtValue, int $ttl): array
@@ -356,10 +476,15 @@ class ExternalDnsManager
             return ['ok' => false, 'message' => 'DigitalOcean zone not found for ' . $domain];
         }
         $headers = ['Authorization: Bearer ' . trim((string)$cfg['api_token']), 'Content-Type: application/json'];
+        $listed = $this->listDigitalOceanTxtRecords($zone, $fqdn, $headers, $cfg);
+        if (!$listed['ok']) {
+            return ['ok' => false, 'message' => 'DigitalOcean lookup failed: ' . $listed['error']];
+        }
+
         $relName = self::relativeToZone($fqdn, $zone);
         $matchedIds = [];
-        foreach ($this->listDigitalOceanTxtRecords($zone, $fqdn, $headers) as $rec) {
-            if (strtolower((string)($rec['name'] ?? '')) === $relName && !empty($rec['id'])) {
+        foreach ($listed['records'] as $rec) {
+            if (!empty($rec['id']) && self::isMatchingBimiRecord($rec, $relName, 'data')) {
                 $matchedIds[] = (string)$rec['id'];
             }
         }
@@ -374,13 +499,21 @@ class ExternalDnsManager
         } else {
             $res = ($this->httpFn)('POST', 'https://api.digitalocean.com/v2/domains/' . rawurlencode($zone) . '/records', $headers, $body);
         }
-        if ($res['ok']) {
+        $json = json_decode((string)$res['body'], true);
+        $doBodyTrim = trim((string)$res['body']);
+        $doOk = $res['ok']
+            && (!is_array($json) || (empty($json['message']) && empty($json['id'])))
+            && (!empty($json['domain_record']['id']) || $doBodyTrim === '' || $doBodyTrim === '{}');
+        if ($doOk) {
             foreach (array_slice($matchedIds, 1) as $dupId) {
-                ($this->httpFn)('DELETE', 'https://api.digitalocean.com/v2/domains/' . rawurlencode($zone) . '/records/' . rawurlencode($dupId), $headers, null);
+                $del = ($this->httpFn)('DELETE', 'https://api.digitalocean.com/v2/domains/' . rawurlencode($zone) . '/records/' . rawurlencode($dupId), $headers, null);
+                if (!$del['ok']) {
+                    return ['ok' => false, 'message' => 'DigitalOcean BIMI TXT updated but failed to remove duplicate record: ' . $this->extractApiError($del, $cfg, 'Delete failed')];
+                }
             }
             return ['ok' => true, 'message' => 'DigitalOcean DNS BIMI TXT synced (' . $fqdn . ').'];
         }
-        return ['ok' => false, 'message' => 'DigitalOcean sync failed: ' . self::sanitizeError((string)$res['error'], $cfg)];
+        return ['ok' => false, 'message' => 'DigitalOcean sync failed: ' . $this->extractApiError($res, $cfg, 'DigitalOcean API error')];
     }
 
     private function digitaloceanDelete(array $cfg, string $domain, string $fqdn): array
@@ -393,34 +526,63 @@ class ExternalDnsManager
             return ['ok' => false, 'message' => 'DigitalOcean zone not found for ' . $domain];
         }
         $headers = ['Authorization: Bearer ' . trim((string)$cfg['api_token'])];
+        $listed = $this->listDigitalOceanTxtRecords($zone, $fqdn, $headers, $cfg);
+        if (!$listed['ok']) {
+            return ['ok' => false, 'message' => 'DigitalOcean lookup failed: ' . $listed['error']];
+        }
+
         $relName = self::relativeToZone($fqdn, $zone);
-        $deleted = 0;
-        foreach ($this->listDigitalOceanTxtRecords($zone, $fqdn, $headers) as $rec) {
-            if (strtolower((string)($rec['name'] ?? '')) === $relName && !empty($rec['id'])) {
-                $r = ($this->httpFn)('DELETE', 'https://api.digitalocean.com/v2/domains/' . rawurlencode($zone) . '/records/' . rawurlencode((string)$rec['id']), $headers, null);
-                if ($r['ok']) {
-                    $deleted++;
-                }
+        $targetIds = [];
+        foreach ($listed['records'] as $rec) {
+            if (!empty($rec['id']) && self::isMatchingBimiRecord($rec, $relName, 'data')) {
+                $targetIds[] = (string)$rec['id'];
             }
         }
-        return $deleted > 0
-            ? ['ok' => true, 'message' => 'Deleted BIMI TXT from DigitalOcean DNS (' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'No matching BIMI TXT record found on DigitalOcean DNS.'];
+        if (empty($targetIds)) {
+            return ['ok' => false, 'message' => 'No matching BIMI TXT record found on DigitalOcean DNS.'];
+        }
+
+        $deleted = 0;
+        foreach ($targetIds as $recId) {
+            $r = ($this->httpFn)('DELETE', 'https://api.digitalocean.com/v2/domains/' . rawurlencode($zone) . '/records/' . rawurlencode($recId), $headers, null);
+            if (!$r['ok']) {
+                return ['ok' => false, 'message' => 'DigitalOcean delete failed: ' . $this->extractApiError($r, $cfg, 'Delete failed')];
+            }
+            $deleted++;
+        }
+        return ['ok' => true, 'message' => 'Deleted ' . $deleted . ' BIMI TXT record(s) from DigitalOcean DNS (' . $fqdn . ').'];
     }
 
-    private function findBunnyZone(array $cfg, string $domain): ?array
+    /**
+     * Resolves a Bunny DNS zone and fetches its full record collection via GET /dnszone/{id}.
+     *
+     * @return array{ok:bool,zone:?array<string,mixed>,error:string}
+     */
+    private function findBunnyZone(array $cfg, string $domain): array
     {
         $headers = ['AccessKey: ' . trim((string)$cfg['api_token']), 'Content-Type: application/json'];
         foreach (DnsZoneHelper::candidateZones($domain) as $cand) {
             $res = ($this->httpFn)('GET', 'https://api.bunny.net/dnszone?search=' . rawurlencode($cand['zone']), $headers, null);
-            $json = json_decode($res['body'], true);
+            if (!$res['ok']) {
+                return ['ok' => false, 'zone' => null, 'error' => $this->extractApiError($res, $cfg, 'Bunny zone search failed')];
+            }
+            $json = json_decode((string)$res['body'], true);
             foreach (($json['Items'] ?? []) as $item) {
-                if (strtolower((string)($item['Domain'] ?? '')) === $cand['zone']) {
-                    return $item;
+                if (is_array($item) && strtolower((string)($item['Domain'] ?? '')) === $cand['zone'] && !empty($item['Id'])) {
+                    $zoneId = (string)$item['Id'];
+                    $fullRes = ($this->httpFn)('GET', 'https://api.bunny.net/dnszone/' . rawurlencode($zoneId), $headers, null);
+                    if (!$fullRes['ok']) {
+                        return ['ok' => false, 'zone' => null, 'error' => $this->extractApiError($fullRes, $cfg, 'Bunny zone record fetch failed')];
+                    }
+                    $fullJson = json_decode((string)$fullRes['body'], true);
+                    if (!is_array($fullJson) || !array_key_exists('Records', $fullJson)) {
+                        return ['ok' => false, 'zone' => null, 'error' => 'Bunny zone response missing Records list'];
+                    }
+                    return ['ok' => true, 'zone' => $fullJson, 'error' => ''];
                 }
             }
         }
-        return null;
+        return ['ok' => false, 'zone' => null, 'error' => 'Bunny DNS zone not found for ' . $domain];
     }
 
     private function bunnyUpsert(array $cfg, string $domain, string $fqdn, string $txtValue, int $ttl): array
@@ -428,18 +590,18 @@ class ExternalDnsManager
         if (empty($cfg['api_token'])) {
             return ['ok' => false, 'message' => 'Bunny.net API key is missing.'];
         }
-        $zone = $this->findBunnyZone($cfg, $domain);
-        if ($zone === null) {
-            return ['ok' => false, 'message' => 'Bunny DNS zone not found for ' . $domain];
+        $zoneLookup = $this->findBunnyZone($cfg, $domain);
+        if (!$zoneLookup['ok'] || !is_array($zoneLookup['zone'])) {
+            return ['ok' => false, 'message' => $zoneLookup['error']];
         }
+        $zone = $zoneLookup['zone'];
         $headers = ['AccessKey: ' . trim((string)$cfg['api_token']), 'Content-Type: application/json'];
         $zoneId = (string)$zone['Id'];
-        $relName = self::relativeToZone($fqdn, strtolower((string)$zone['Domain']));
-        $existingId = null;
+        $relName = self::relativeToZone($fqdn, strtolower((string)($zone['Domain'] ?? $domain)));
+        $matchedIds = [];
         foreach (($zone['Records'] ?? []) as $rec) {
-            if ((int)($rec['Type'] ?? -1) === 3 && strtolower((string)($rec['Name'] ?? '')) === $relName) {
-                $existingId = (string)$rec['Id'];
-                break;
+            if (is_array($rec) && !empty($rec['Id']) && self::isMatchingBimiRecord($rec, $relName, 'Value', 3)) {
+                $matchedIds[] = (string)$rec['Id'];
             }
         }
         $payload = json_encode([
@@ -448,14 +610,23 @@ class ExternalDnsManager
             'Value' => $txtValue,
             'Ttl' => max(60, $ttl),
         ]);
-        if ($existingId !== null) {
-            $res = ($this->httpFn)('POST', 'https://api.bunny.net/dnszone/' . rawurlencode($zoneId) . '/records/' . rawurlencode($existingId), $headers, $payload);
+        if (!empty($matchedIds)) {
+            // Bunny update endpoint is POST /dnszone/{zoneId}/records/{recordId} -> 204 No Content
+            $res = ($this->httpFn)('POST', 'https://api.bunny.net/dnszone/' . rawurlencode($zoneId) . '/records/' . rawurlencode($matchedIds[0]), $headers, $payload);
         } else {
+            // Bunny create endpoint is PUT /dnszone/{zoneId}/records -> 201 Created
             $res = ($this->httpFn)('PUT', 'https://api.bunny.net/dnszone/' . rawurlencode($zoneId) . '/records', $headers, $payload);
         }
-        return $res['ok']
-            ? ['ok' => true, 'message' => 'Bunny DNS BIMI TXT synced (' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'Bunny DNS sync failed: ' . self::sanitizeError((string)$res['error'], $cfg)];
+        if ($res['ok']) {
+            foreach (array_slice($matchedIds, 1) as $dupId) {
+                $del = ($this->httpFn)('DELETE', 'https://api.bunny.net/dnszone/' . rawurlencode($zoneId) . '/records/' . rawurlencode($dupId), $headers, null);
+                if (!$del['ok']) {
+                    return ['ok' => false, 'message' => 'Bunny BIMI TXT updated but failed to remove duplicate record: ' . $this->extractApiError($del, $cfg, 'Delete failed')];
+                }
+            }
+            return ['ok' => true, 'message' => 'Bunny DNS BIMI TXT synced (' . $fqdn . ').'];
+        }
+        return ['ok' => false, 'message' => 'Bunny DNS sync failed: ' . $this->extractApiError($res, $cfg, 'Bunny DNS API error')];
     }
 
     private function bunnyDelete(array $cfg, string $domain, string $fqdn): array
@@ -463,25 +634,32 @@ class ExternalDnsManager
         if (empty($cfg['api_token'])) {
             return ['ok' => false, 'message' => 'Bunny.net API key is missing.'];
         }
-        $zone = $this->findBunnyZone($cfg, $domain);
-        if ($zone === null) {
-            return ['ok' => false, 'message' => 'Bunny DNS zone not found for ' . $domain];
+        $zoneLookup = $this->findBunnyZone($cfg, $domain);
+        if (!$zoneLookup['ok'] || !is_array($zoneLookup['zone'])) {
+            return ['ok' => false, 'message' => $zoneLookup['error']];
         }
+        $zone = $zoneLookup['zone'];
         $headers = ['AccessKey: ' . trim((string)$cfg['api_token'])];
         $zoneId = (string)$zone['Id'];
-        $relName = self::relativeToZone($fqdn, strtolower((string)$zone['Domain']));
-        $deleted = 0;
+        $relName = self::relativeToZone($fqdn, strtolower((string)($zone['Domain'] ?? $domain)));
+        $targetIds = [];
         foreach (($zone['Records'] ?? []) as $rec) {
-            if ((int)($rec['Type'] ?? -1) === 3 && strtolower((string)($rec['Name'] ?? '')) === $relName && !empty($rec['Id'])) {
-                $r = ($this->httpFn)('DELETE', 'https://api.bunny.net/dnszone/' . rawurlencode($zoneId) . '/records/' . rawurlencode((string)$rec['Id']), $headers, null);
-                if ($r['ok']) {
-                    $deleted++;
-                }
+            if (is_array($rec) && !empty($rec['Id']) && self::isMatchingBimiRecord($rec, $relName, 'Value', 3)) {
+                $targetIds[] = (string)$rec['Id'];
             }
         }
-        return $deleted > 0
-            ? ['ok' => true, 'message' => 'Deleted BIMI TXT from Bunny DNS (' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'No matching BIMI TXT record found on Bunny DNS.'];
+        if (empty($targetIds)) {
+            return ['ok' => false, 'message' => 'No matching BIMI TXT record found on Bunny DNS.'];
+        }
+        $deleted = 0;
+        foreach ($targetIds as $recId) {
+            $r = ($this->httpFn)('DELETE', 'https://api.bunny.net/dnszone/' . rawurlencode($zoneId) . '/records/' . rawurlencode($recId), $headers, null);
+            if (!$r['ok']) {
+                return ['ok' => false, 'message' => 'Bunny DNS delete failed: ' . $this->extractApiError($r, $cfg, 'Delete failed')];
+            }
+            $deleted++;
+        }
+        return ['ok' => true, 'message' => 'Deleted ' . $deleted . ' BIMI TXT record(s) from Bunny DNS (' . $fqdn . ').'];
     }
 
     private function webhookCall(array $cfg, string $action, string $domain, string $selector, string $fqdn, string $txtValue, int $ttl): array
@@ -511,9 +689,12 @@ class ExternalDnsManager
             'ttl' => $ttl,
         ]);
         $res = ($this->httpFn)('POST', $url, $headers, $payload);
-        return $res['ok']
-            ? ['ok' => true, 'message' => 'External DNS webhook executed (' . $action . ' ' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'Webhook failed: ' . self::sanitizeError((string)$res['error'], $cfg)];
+        $json = json_decode((string)$res['body'], true);
+        $explicitFailure = is_array($json) && ((array_key_exists('ok', $json) && $json['ok'] === false) || (array_key_exists('success', $json) && $json['success'] === false));
+        if ($res['ok'] && !$explicitFailure) {
+            return ['ok' => true, 'message' => 'External DNS webhook executed (' . $action . ' ' . $fqdn . ').'];
+        }
+        return ['ok' => false, 'message' => 'Webhook failed: ' . $this->extractApiError($res, $cfg, 'Webhook returned an error')];
     }
 
     private static function relativeToZone(string $fqdn, string $zone): string

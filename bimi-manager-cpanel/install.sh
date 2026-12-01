@@ -32,6 +32,30 @@ if [[ ! -f "${SRC_DIR}/install.json" || ! -f "${SRC_DIR}/cpanel/index.live.php" 
   exit 1
 fi
 
+echo "==> [0/6] PHP eklentileri ve dosya sistemi izinleri dogrulaniyor..."
+if ! "${CP_PHP}" -r '
+  $required = ["dom", "curl", "openssl", "json"];
+  $missing = [];
+  foreach ($required as $ext) {
+    if (!extension_loaded($ext)) {
+      $missing[] = $ext;
+    }
+  }
+  if (!empty($missing)) {
+    fwrite(STDERR, "HATA / ERROR: Gerekli cPanel PHP eklentileri eksik: " . implode(", ", $missing) . "\n");
+    exit(1);
+  }
+'; then
+  exit 1
+fi
+
+for wr_dir in "/var/cpanel" "${CPANEL_BASE}" "/usr/local/cpanel/whostmgr/docroot/cgi"; do
+  if [[ ! -d "${wr_dir}" || ! -w "${wr_dir}" ]]; then
+    echo "HATA / ERROR: Dizin mevcut degil veya yazma izni yok: ${wr_dir}" >&2
+    exit 1
+  fi
+done
+
 echo "==> [1/6] Kalici paket deposu hazirlaniyor (${STORE_DIR})..."
 mkdir -p "${STORE_DIR}"
 chmod 0700 "${STORE_DIR}"

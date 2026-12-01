@@ -328,14 +328,23 @@ class UiRenderer
     {
         $vmcReport = VmcValidator::validateUrl($state['vmcUrlInput'], $domain, $lang);
         $state['vmcReport'] = $vmcReport;
-        $state['notices'][] = [
-            'type' => $vmcReport['ok'] ? ($vmcReport['status'] === 'empty' ? 'warning' : 'success') : 'error',
-            'text' => $vmcReport['ok']
-                ? ($vmcReport['status'] === 'empty'
-                    ? $vmcReport['warnings'][0]
-                    : ($lang === 'en' ? 'VMC/CMC certificate and trust chain verified.' : 'VMC/CMC sertifikası ve güven zinciri doğrulandı.'))
-                : implode(' ', $vmcReport['errors']),
-        ];
+        if (!$vmcReport['ok']) {
+            $state['notices'][] = ['type' => 'error', 'text' => implode(' ', $vmcReport['errors'])];
+            return;
+        }
+        if ($vmcReport['status'] === 'empty') {
+            $state['notices'][] = ['type' => 'warning', 'text' => $vmcReport['warnings'][0] ?? ''];
+            return;
+        }
+        $revGood = (($vmcReport['cert']['revocation_status'] ?? '') === 'good');
+        $okText = $revGood
+            ? ($lang === 'en'
+                ? 'VMC/CMC certificate, MVA trust chain, and revocation status verified.'
+                : 'VMC/CMC sertifikası, MVA güven zinciri ve iptal durumu doğrulandı.')
+            : ($lang === 'en'
+                ? 'VMC/CMC certificate and MVA trust chain verified (revocation status unchecked — see warnings).'
+                : 'VMC/CMC sertifikası ve MVA güven zinciri doğrulandı (iptal kontrolü yapılamadı — uyarılara bakın).');
+        $state['notices'][] = ['type' => 'success', 'text' => $okText];
     }
 
     private static function handleSaveBimi(
@@ -373,7 +382,7 @@ class UiRenderer
             $extCfg = self::resolveExternalDnsConfig($adapter, $store, $domainMeta, $domain);
             $extRes = (new ExternalDnsManager())->upsertBimiRecord($extCfg, $domain, $selector, $txtVal, $ttl);
             $store->appendAudit($operator, $domain, 'upsert_external_bimi', $extRes['ok'], ($extCfg['provider'] ?? 'none') . ': ' . $extRes['message']);
-            $state['notices'][] = ['type' => $extRes['ok'] ? 'success' : 'warning', 'text' => $extRes['message']];
+            $state['notices'][] = ['type' => $extRes['ok'] ? 'success' : 'error', 'text' => $extRes['message']];
         }
         if (!$didWork) {
             $state['notices'][] = ['type' => 'warning', 'text' => $lang === 'en' ? 'No DNS target selected.' : 'Herhangi bir DNS hedefi seçilmedi.'];
@@ -398,7 +407,7 @@ class UiRenderer
             $extCfg = self::resolveExternalDnsConfig($adapter, $store, $domainMeta, $domain);
             $extDel = (new ExternalDnsManager())->deleteBimiRecord($extCfg, $domain, $selector);
             $store->appendAudit($operator, $domain, 'delete_external_bimi', $extDel['ok'], ($extCfg['provider'] ?? 'none') . ': ' . $extDel['message']);
-            $state['notices'][] = ['type' => $extDel['ok'] ? 'success' : 'warning', 'text' => $extDel['message']];
+            $state['notices'][] = ['type' => $extDel['ok'] ? 'success' : 'error', 'text' => $extDel['message']];
         }
     }
 
@@ -790,7 +799,7 @@ class UiRenderer
           <strong><?=bimi_h($c['mark_type'])?></strong> — CN: <?=bimi_h($c['subject_cn'])?> | Org: <?=bimi_h($c['subject_o'])?> | Issuer: <?=bimi_h($c['issuer_o'])?> |
           <?=bimi_h($c['valid_from'])?> → <?=bimi_h($c['valid_to'])?> (<?=bimi_h((string)$c['days_remaining'])?>d) |
           SAN: <?=bimi_h(implode(', ', $c['san_domains']) ?: '—')?> |
-          BIMI EKU: <?=$c['has_bimi_eku']?'OK':'FAIL'?> | Logotype: <?=$c['has_logotype']?'OK':'FAIL'?> | Chain: <?=$c['chain_verified']?'VERIFIED':'UNVERIFIED'?>
+          BIMI EKU: <?=$c['has_bimi_eku']?'OK':'FAIL'?> | Logotype SVG: <?=!empty($c['embedded_svg_valid'])?'OK':'FAIL'?> | MVA Chain: <?=!empty($c['mva_verified'])?'VERIFIED':'UNVERIFIED'?> | Revocation: <?=bimi_h(strtoupper((string)($c['revocation_status'] ?? 'unchecked')))?>
           <?php if (!empty($vmcReport['errors'])): ?>
             <ul class="bm-list"><?php foreach ($vmcReport['errors'] as $e): ?><li><?=bimi_h($e)?></li><?php endforeach; ?></ul>
           <?php endif; ?>

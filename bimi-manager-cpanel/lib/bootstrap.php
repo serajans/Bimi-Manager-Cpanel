@@ -1,9 +1,11 @@
 <?php
 declare(strict_types=1);
 
-define('BIMI_MANAGER_VERSION', '1.2.0');
+define('BIMI_MANAGER_VERSION', '1.2.1');
 
 require_once __DIR__ . '/i18n.php';
+require_once __DIR__ . '/PublicSuffixList.php';
+require_once __DIR__ . '/X509Asn1Helper.php';
 require_once __DIR__ . '/SettingsStore.php';
 require_once __DIR__ . '/AdapterInterface.php';
 require_once __DIR__ . '/DnsZoneHelper.php';
@@ -91,6 +93,13 @@ function bimi_valid_https_url(string $url): bool
     }
     if (!empty($parts['user']) || !empty($parts['pass'])) {
         return false;
+    }
+    if (isset($parts['port'])) {
+        $port = (int)$parts['port'];
+        $blockedPorts = [2077, 2078, 2079, 2080, 2082, 2083, 2086, 2087, 2095, 2096, 2375, 2376, 3306, 5432, 6379, 9200, 11211, 27017];
+        if (($port < 1024 && $port !== 443) || in_array($port, $blockedPorts, true)) {
+            return false;
+        }
     }
     return filter_var($url, FILTER_VALIDATE_URL) !== false;
 }
@@ -386,7 +395,8 @@ function bimi_curl_single_hop(
     array $headers,
     ?string $body,
     int $maxBytes,
-    int $timeout
+    int $timeout,
+    bool $allowHttpForCrl = false
 ): array {
     $ch = curl_init($url);
     $respBody = '';
@@ -433,7 +443,12 @@ function bimi_curl_single_hop(
         $opts[CURLOPT_POSTFIELDS] = $body;
     }
     if (defined('CURLPROTO_HTTPS')) {
-        $opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
+        $opts[CURLOPT_PROTOCOLS] = ($allowHttpForCrl && defined('CURLPROTO_HTTP'))
+            ? (CURLPROTO_HTTPS | CURLPROTO_HTTP)
+            : CURLPROTO_HTTPS;
+        if (defined('CURLOPT_REDIR_PROTOCOLS')) {
+            $opts[CURLOPT_REDIR_PROTOCOLS] = CURLPROTO_HTTPS;
+        }
     }
     curl_setopt_array($ch, $opts);
 
@@ -464,6 +479,69 @@ function bimi_curl_single_hop(
 function bimi_http_get(string $url, int $maxBytes = 262144, int $timeout = 10, ?callable $resolver = null, ?callable $transport = null): array
 {
     return bimi_http_request('GET', $url, [], null, $maxBytes, $timeout, 4, $resolver, $transport);
+}
+
+/**
+ * SSRF-hardened fetcher reserved strictly for X.509 CRL/OCSP endpoints (http:// or https:// on port 80/443).
+ * Never allows redirects, private/loopback/link-local/CGNAT/ULA IPs, or non-standard ports.
+ *
+ * @return array{ok:bool,status:int,content_type:string,body:string,effective_url:string,error:string}
+ */
+function bimi_crl_http_fetch(
+    string $method,
+    string $url,
+    array $headers = [],
+    ?string $body = null,
+    int $maxBytes = 524288,
+    int $timeout = 5,
+    ?callable $resolver = null,
+    ?callable $transport = null
+): array {
+    $url = trim($url);
+    $parts = parse_url($url);
+    if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host']) || !empty($parts['user']) || !empty($parts['pass'])) {
+        return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $url, 'error' => 'Invalid CRL/OCSP URL'];
+    }
+    $scheme = strtolower((string)$parts['scheme']);
+    if (!in_array($scheme, ['http', 'https'], true) || preg_match('/[\r\n\s]/', $url)) {
+        return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $url, 'error' => 'Disallowed CRL/OCSP URL scheme'];
+    }
+    $defaultPort = $scheme === 'https' ? 443 : 80;
+    $port = (int)($parts['port'] ?? $defaultPort);
+    if (!in_array($port, [80, 443], true)) {
+        return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $url, 'error' => 'Disallowed port for CRL/OCSP endpoint'];
+    }
+    $host = (string)$parts['host'];
+    $resolved = bimi_resolve_safe_host($host, $resolver);
+    if (!$resolved['ok']) {
+        return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $url, 'error' => $resolved['error']];
+    }
+    if ($transport !== null) {
+        $resp = $transport(strtoupper($method), $url, $headers, $body, $resolved['ips']);
+        $status = (int)($resp['status'] ?? 0);
+        return [
+            'ok' => $status >= 200 && $status < 300,
+            'status' => $status,
+            'content_type' => (string)($resp['content_type'] ?? ''),
+            'body' => (string)($resp['body'] ?? ''),
+            'effective_url' => $url,
+            'error' => (string)($resp['error'] ?? ''),
+        ];
+    }
+    if (!function_exists('curl_init')) {
+        return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $url, 'error' => 'PHP cURL extension is required'];
+    }
+    $resp = bimi_curl_single_hop(strtoupper($method), $url, $host, $port, $resolved['ips'], $headers, $body, $maxBytes, $timeout, true);
+    $status = (int)($resp['status'] ?? 0);
+    $ok = ($status >= 200 && $status < 300) && empty($resp['error']);
+    return [
+        'ok' => $ok,
+        'status' => $status,
+        'content_type' => (string)($resp['content_type'] ?? ''),
+        'body' => (string)($resp['body'] ?? ''),
+        'effective_url' => $url,
+        'error' => $ok ? '' : ($resp['error'] !== '' ? $resp['error'] : ('HTTP ' . $status)),
+    ];
 }
 
 /**

@@ -8,28 +8,29 @@ class SvgTinyPsValidator
 {
     public const MAX_BYTES = 32768; // 32 KB limit per BIMI spec
 
-    private const FORBIDDEN_ELEMENTS = [
-        'script',
-        'style',
-        'animate',
-        'animatecolor',
-        'animatemotion',
-        'animatetransform',
-        'set',
-        'discard',
-        'foreignobject',
-        'image',
-        'audio',
-        'video',
-        'animation',
-        'handler',
-        'listener',
-        'iframe',
-        'object',
-        'embed',
-        'link',
-        'filter',
-        'mask',
+    /**
+     * Closed grammar allowlist derived from BIMI SVG Tiny-PS 1.2 (draft-ietf-bimi-svg-tiny-ps).
+     */
+    private const ALLOWED_ELEMENTS = [
+        'svg',
+        'g',
+        'defs',
+        'use',
+        'title',
+        'desc',
+        'path',
+        'rect',
+        'circle',
+        'ellipse',
+        'line',
+        'polyline',
+        'polygon',
+        'lineargradient',
+        'radialgradient',
+        'stop',
+        'solidcolor',
+        'text',
+        'tspan',
     ];
 
     private const SAFE_STYLE_PROPS = [
@@ -163,22 +164,28 @@ class SvgTinyPsValidator
             }
         }
 
-        // Direct <title> child check
+        // Direct <title> child check (mandatory, non-empty, occurs once directly under <svg>; <=65 chars recommended)
         $titleText = '';
-        $hasTitle = false;
+        $directTitleCount = 0;
         foreach ($root->childNodes as $child) {
             if ($child instanceof DOMElement && strtolower($child->localName) === 'title') {
-                $hasTitle = true;
-                $titleText = trim((string)$child->textContent);
-                break;
+                $directTitleCount++;
+                if ($directTitleCount === 1) {
+                    $titleText = trim((string)$child->textContent);
+                }
             }
         }
         $info['title'] = $titleText;
-        if (!$hasTitle || $titleText === '') {
+        if ($directTitleCount === 0 || $titleText === '') {
             $errors[] = $lang === 'en'
                 ? 'A non-empty <title> element directly inside <svg> is required.'
                 : '<svg> içinde doğrudan boş olmayan bir <title> etiketi bulunmalıdır.';
         } else {
+            if ($directTitleCount > 1) {
+                $errors[] = $lang === 'en'
+                    ? 'Only one direct <title> element is permitted under <svg> (found ' . $directTitleCount . ').'
+                    : '<svg> altında yalnızca bir adet doğrudan <title> etiketi bulunmalıdır (mevcut: ' . $directTitleCount . ').';
+            }
             $titleLen = self::utf8Len($titleText);
             if ($titleLen > 65) {
                 $warnings[] = $lang === 'en'
@@ -187,7 +194,7 @@ class SvgTinyPsValidator
             }
         }
 
-        // Recursive element and attribute inspection
+        // Recursive closed-grammar element & attribute inspection
         self::inspectNodeTree($root, $errors, $warnings, $lang);
 
         return [
@@ -201,16 +208,28 @@ class SvgTinyPsValidator
     private static function inspectNodeTree(DOMElement $el, array &$errors, array &$warnings, string $lang): void
     {
         $tag = strtolower($el->localName);
-        if (in_array($tag, self::FORBIDDEN_ELEMENTS, true) || bimi_starts_with($tag, 'fe')) {
-            $errors[] = ($lang === 'en'
-                ? 'Forbidden element <' . $tag . '> is not permitted in SVG Tiny-PS.'
-                : 'Yasaklı öğe <' . $tag . '> SVG Tiny-PS profilinde kullanılamaz.');
+        $elNs = (string)$el->namespaceURI;
+
+        if ($elNs !== '' && $elNs !== 'http://www.w3.org/2000/svg') {
+            $errors[] = $lang === 'en'
+                ? 'Foreign namespace element <' . $el->tagName . '> (' . $elNs . ') is disallowed in SVG Tiny-PS.'
+                : 'Yabancı XML ad alanındaki <' . $el->tagName . '> öğesi SVG Tiny-PS profilinde yasaktır.';
+        } elseif (!in_array($tag, self::ALLOWED_ELEMENTS, true) || bimi_starts_with($tag, 'fe')) {
+            $errors[] = $lang === 'en'
+                ? 'Disallowed element <' . $tag . '> is not permitted in the SVG Tiny-PS closed allowlist.'
+                : 'İzin verilmeyen <' . $tag . '> öğesi SVG Tiny-PS kapalı profil listesinde yer almıyor.';
+        } elseif ($tag === 'text' || $tag === 'tspan') {
+            $warnings[] = $lang === 'en'
+                ? '<text>/<tspan> elements may render inconsistently across mail clients; converting text to <path> outlines is recommended.'
+                : '<text>/<tspan> öğeleri e-posta istemcilerinde farklı görünebilir; yazıların <path> vektör çizimine dönüştürülmesi önerilir.';
         }
 
         if ($el->hasAttributes()) {
             foreach ($el->attributes as $attr) {
-                $name = strtolower($attr->name);
                 $localName = strtolower($attr->localName ?: $attr->name);
+                if ($localName === 'xmlns' || bimi_starts_with(strtolower($attr->name), 'xmlns:')) {
+                    continue;
+                }
                 $val = trim((string)$attr->value);
 
                 if (bimi_starts_with($localName, 'on')) {
@@ -226,26 +245,17 @@ class SvgTinyPsValidator
                 }
 
                 if ($localName === 'href') {
-                    if ($val !== '' && $val[0] !== '#') {
+                    if ($val === '' || $val[0] !== '#' || !preg_match('/^#[A-Za-z_][A-Za-z0-9_.:-]*$/', $val)) {
                         $errors[] = $lang === 'en'
-                            ? 'External or data URI reference in "' . $attr->name . '" is forbidden.'
-                            : '"' . $attr->name . '" içinde harici veya data URI referansı yasaktır.';
+                            ? 'Only local #fragment references are allowed in "' . $attr->name . '".'
+                            : '"' . $attr->name . '" niteliğinde yalnızca yerel #id referanslarına izin verilir.';
                     }
                 }
 
-                if (preg_match('/url\s*\(\s*["\']?([^"\'\)]+)/i', $val, $um)) {
-                    $ref = trim($um[1]);
-                    if ($ref !== '' && $ref[0] !== '#') {
-                        $errors[] = $lang === 'en'
-                            ? 'External url(...) reference is forbidden in attribute "' . $attr->name . '".'
-                            : '"' . $attr->name . '" niteliğinde harici url(...) referansı yasaktır.';
-                    }
-                }
-
-                if (stripos($val, 'javascript:') !== false || stripos($val, 'data:image/') !== false) {
+                if (!self::isSafeStyleValue($val, true)) {
                     $errors[] = $lang === 'en'
-                        ? 'Unsafe URI scheme inside attribute "' . $attr->name . '".'
-                        : '"' . $attr->name . '" niteliğinde güvensiz URI şeması tespit edildi.';
+                        ? 'Unsafe external/script URI or url(...) reference inside attribute "' . $attr->name . '".'
+                        : '"' . $attr->name . '" niteliğinde güvensiz harici/betik URI veya url(...) referansı tespit edildi.';
                 }
             }
         }
@@ -422,16 +432,23 @@ class SvgTinyPsValidator
         }
     }
 
-    private static function isSafeStyleValue(string $val): bool
+    private static function isSafeStyleValue(string $val, bool $checkHttpSchemes = false): bool
     {
-        if (stripos($val, 'javascript:') !== false || stripos($val, 'expression(') !== false) {
+        if (stripos($val, 'javascript:') !== false
+            || stripos($val, 'vbscript:') !== false
+            || stripos($val, 'data:') !== false
+            || stripos($val, 'expression(') !== false
+        ) {
+            return false;
+        }
+        if ($checkHttpSchemes && preg_match('#(?:https?|file)://#i', $val)) {
             return false;
         }
         if (stripos($val, 'url') === false) {
             return true;
         }
         if (!preg_match_all('/url\s*\(([^)]*)\)/i', $val, $matches, PREG_SET_ORDER)) {
-            return false;
+            return !preg_match('/url\s*\(/i', $val);
         }
         $remainder = preg_replace('/url\s*\([^)]*\)/i', '', $val);
         if (!is_string($remainder) || preg_match('/url\s*\(/i', $remainder)) {

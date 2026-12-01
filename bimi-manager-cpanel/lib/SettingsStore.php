@@ -13,6 +13,8 @@ class SettingsStore
     private string $secretFile;
     private string $encKeyFile;
     private string $auditFile;
+    private string $lockFile;
+    private bool $lockHeld = false;
 
     public function __construct(?string $baseDir = null, ?string $ownerUser = null)
     {
@@ -30,6 +32,7 @@ class SettingsStore
         $this->secretFile = $this->baseDir . DIRECTORY_SEPARATOR . '.csrf_secret';
         $this->encKeyFile = $this->baseDir . DIRECTORY_SEPARATOR . '.enc_key';
         $this->auditFile = $this->baseDir . DIRECTORY_SEPARATOR . 'audit.log';
+        $this->lockFile = $this->baseDir . DIRECTORY_SEPARATOR . '.store.lock';
     }
 
     public static function forWhm(): self
@@ -107,7 +110,63 @@ class SettingsStore
 
     private function isSafeRegularPath(string $path): bool
     {
+        clearstatcache(true, $this->baseDir);
+        clearstatcache(true, $path);
         return !is_link($this->baseDir) && !is_link($path);
+    }
+
+    /**
+     * Serializes read-modify-write and secret initialization across concurrent processes via flock(LOCK_EX).
+     *
+     * @return mixed
+     */
+    private function withLock(callable $fn)
+    {
+        if ($this->lockHeld) {
+            return $fn();
+        }
+        if (!$this->ensureDir() || !$this->isSafeRegularPath($this->lockFile)) {
+            return false;
+        }
+        $fp = @fopen($this->lockFile, 'c+');
+        if (!is_resource($fp)) {
+            return false;
+        }
+        if (DIRECTORY_SEPARATOR === '/') {
+            @chmod($this->lockFile, 0600);
+        }
+        $this->chownToOwner($this->lockFile);
+        $this->lockHeld = true;
+        try {
+            @flock($fp, LOCK_EX);
+            return $fn();
+        } finally {
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
+            $this->lockHeld = false;
+        }
+    }
+
+    private function cleanupStaleTempFiles(string $targetPath): void
+    {
+        $prefix = basename($targetPath) . '.tmp.';
+        $cutoff = time() - 300;
+        $entries = @scandir($this->baseDir);
+        if (!is_array($entries)) {
+            return;
+        }
+        foreach ($entries as $entry) {
+            if (!bimi_starts_with($entry, $prefix)) {
+                continue;
+            }
+            $candidate = $this->baseDir . DIRECTORY_SEPARATOR . $entry;
+            if (!is_link($candidate) && is_file($candidate)) {
+                $mtime = @filemtime($candidate);
+                if (is_int($mtime) && $mtime < $cutoff) {
+                    @unlink($candidate);
+                }
+            }
+        }
     }
 
     private function writeAtomic(string $path, string $content): bool
@@ -115,6 +174,7 @@ class SettingsStore
         if (!$this->ensureDir() || !$this->isSafeRegularPath($path)) {
             return false;
         }
+        $this->cleanupStaleTempFiles($path);
         try {
             $rand = bin2hex(random_bytes(8));
         } catch (Throwable $e) {
@@ -139,43 +199,49 @@ class SettingsStore
 
     public function getOrCreateCsrfSecret(): string
     {
-        if (!$this->isSafeRegularPath($this->secretFile)) {
-            return '';
-        }
-        if (is_file($this->secretFile)) {
-            $val = trim((string)@file_get_contents($this->secretFile));
-            if (strlen($val) >= 32) {
-                return $val;
+        $res = $this->withLock(function (): string {
+            if (!$this->isSafeRegularPath($this->secretFile)) {
+                return '';
             }
-        }
-        try {
-            $secret = bin2hex(random_bytes(32));
-        } catch (Throwable $e) {
-            return '';
-        }
-        return $this->writeAtomic($this->secretFile, $secret) ? $secret : '';
+            if (is_file($this->secretFile)) {
+                $val = trim((string)@file_get_contents($this->secretFile));
+                if (strlen($val) >= 32) {
+                    return $val;
+                }
+            }
+            try {
+                $secret = bin2hex(random_bytes(32));
+            } catch (Throwable $e) {
+                return '';
+            }
+            return $this->writeAtomic($this->secretFile, $secret) ? $secret : '';
+        });
+        return is_string($res) ? $res : '';
     }
 
     private function getOrCreateEncKey(): string
     {
-        if (!$this->isSafeRegularPath($this->encKeyFile)) {
-            return '';
-        }
-        if (is_file($this->encKeyFile)) {
-            $hex = trim((string)@file_get_contents($this->encKeyFile));
-            if (strlen($hex) === 64 && ctype_xdigit($hex)) {
-                $bin = hex2bin($hex);
-                if (is_string($bin) && strlen($bin) === 32) {
-                    return $bin;
+        $res = $this->withLock(function (): string {
+            if (!$this->isSafeRegularPath($this->encKeyFile)) {
+                return '';
+            }
+            if (is_file($this->encKeyFile)) {
+                $hex = trim((string)@file_get_contents($this->encKeyFile));
+                if (strlen($hex) === 64 && ctype_xdigit($hex)) {
+                    $bin = hex2bin($hex);
+                    if (is_string($bin) && strlen($bin) === 32) {
+                        return $bin;
+                    }
                 }
             }
-        }
-        try {
-            $raw = random_bytes(32);
-        } catch (Throwable $e) {
-            return '';
-        }
-        return $this->writeAtomic($this->encKeyFile, bin2hex($raw)) ? $raw : '';
+            try {
+                $raw = random_bytes(32);
+            } catch (Throwable $e) {
+                return '';
+            }
+            return $this->writeAtomic($this->encKeyFile, bin2hex($raw)) ? $raw : '';
+        });
+        return is_string($res) ? $res : '';
     }
 
     private function encryptToken(string $plain): string
@@ -260,12 +326,14 @@ class SettingsStore
 
     public function save(array $config): bool
     {
-        $merged = array_replace_recursive($this->defaultConfig(), $config);
-        $json = json_encode($merged, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-        if (!is_string($json)) {
-            return false;
-        }
-        return $this->writeAtomic($this->configFile, $json);
+        return (bool)$this->withLock(function () use ($config): bool {
+            $merged = array_replace_recursive($this->defaultConfig(), $config);
+            $json = json_encode($merged, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+            if (!is_string($json)) {
+                return false;
+            }
+            return $this->writeAtomic($this->configFile, $json);
+        });
     }
 
     public function getExternalDnsConfig(string $domain): array
@@ -282,43 +350,45 @@ class SettingsStore
 
     public function saveExternalDnsConfig(array $input, string $scopeDomain = ''): bool
     {
-        $all = $this->load();
-        $domainKey = strtolower(rtrim($scopeDomain, '.'));
-        $target = ($domainKey !== '') ? ($all['domain_dns'][$domainKey] ?? $all['external_dns']) : $all['external_dns'];
+        return (bool)$this->withLock(function () use ($input, $scopeDomain): bool {
+            $all = $this->load();
+            $domainKey = strtolower(rtrim($scopeDomain, '.'));
+            $target = ($domainKey !== '') ? ($all['domain_dns'][$domainKey] ?? $all['external_dns']) : $all['external_dns'];
 
-        $provider = (string)($input['provider'] ?? 'none');
-        $allowedProviders = ['none', 'cloudflare', 'hetzner', 'digitalocean', 'bunny', 'webhook'];
-        if (!in_array($provider, $allowedProviders, true)) {
-            $provider = 'none';
-        }
-        $target['provider'] = $provider;
-        $target['email'] = trim((string)($input['email'] ?? ''));
-        $webhookUrl = trim((string)($input['webhook_url'] ?? ''));
-        if ($provider === 'webhook' && !bimi_valid_https_url($webhookUrl)) {
-            return false;
-        }
-        if ($webhookUrl !== '' && !bimi_valid_https_url($webhookUrl)) {
-            $webhookUrl = '';
-        }
-        $target['webhook_url'] = $webhookUrl;
-        $target['zone_id'] = trim((string)($input['zone_id'] ?? ''));
-
-        if (!empty($input['clear_token'])) {
-            $target['api_token'] = '';
-        } elseif (isset($input['api_token']) && trim((string)$input['api_token']) !== '') {
-            try {
-                $target['api_token'] = $this->encryptToken(trim((string)$input['api_token']));
-            } catch (Throwable $e) {
+            $provider = (string)($input['provider'] ?? 'none');
+            $allowedProviders = ['none', 'cloudflare', 'hetzner', 'digitalocean', 'bunny', 'webhook'];
+            if (!in_array($provider, $allowedProviders, true)) {
+                $provider = 'none';
+            }
+            $target['provider'] = $provider;
+            $target['email'] = trim((string)($input['email'] ?? ''));
+            $webhookUrl = trim((string)($input['webhook_url'] ?? ''));
+            if ($provider === 'webhook' && !bimi_valid_https_url($webhookUrl)) {
                 return false;
             }
-        }
+            if ($webhookUrl !== '' && !bimi_valid_https_url($webhookUrl)) {
+                $webhookUrl = '';
+            }
+            $target['webhook_url'] = $webhookUrl;
+            $target['zone_id'] = trim((string)($input['zone_id'] ?? ''));
 
-        if ($domainKey !== '') {
-            $all['domain_dns'][$domainKey] = $target;
-        } else {
-            $all['external_dns'] = $target;
-        }
-        return $this->save($all);
+            if (!empty($input['clear_token'])) {
+                $target['api_token'] = '';
+            } elseif (isset($input['api_token']) && trim((string)$input['api_token']) !== '') {
+                try {
+                    $target['api_token'] = $this->encryptToken(trim((string)$input['api_token']));
+                } catch (Throwable $e) {
+                    return false;
+                }
+            }
+
+            if ($domainKey !== '') {
+                $all['domain_dns'][$domainKey] = $target;
+            } else {
+                $all['external_dns'] = $target;
+            }
+            return $this->save($all);
+        });
     }
 
     public function appendAudit(string $operator, string $domain, string $action, bool $ok, string $detail = ''): void
@@ -326,13 +396,15 @@ class SettingsStore
         if (!$this->ensureDir() || !$this->isSafeRegularPath($this->auditFile)) {
             return;
         }
+        $sanitizedDetail = preg_replace('/[\r\n]+/', ' ', $detail) ?: '';
+        $sanitizedDetail = preg_replace('/(Bearer\s+)[A-Za-z0-9._-]+/i', '$1[REDACTED]', $sanitizedDetail) ?: $sanitizedDetail;
         $line = json_encode([
             'ts' => gmdate('c'),
             'operator' => $operator,
             'domain' => $domain,
             'action' => $action,
             'ok' => $ok,
-            'detail' => substr(preg_replace('/[\r\n]+/', ' ', $detail) ?: '', 0, 300),
+            'detail' => substr($sanitizedDetail, 0, 300),
         ], JSON_UNESCAPED_SLASHES) . "\n";
 
         if (is_file($this->auditFile) && @filesize($this->auditFile) > 1048576) {

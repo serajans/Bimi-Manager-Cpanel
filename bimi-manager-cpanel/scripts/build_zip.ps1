@@ -1,11 +1,11 @@
 param(
-    [string]$OutZip = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "bimi-manager-cpanel-v1.2.0.zip")
+    [string]$OutZip = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "bimi-manager-cpanel-v1.2.1.zip")
 )
 $ErrorActionPreference = "Stop"
 $pluginDir = Split-Path -Parent $PSScriptRoot
 $rootFolderName = Split-Path -Leaf $pluginDir
 
-$textExts = @('.sh', '.php', '.json', '.conf', '.svg', '.md', '.ps1')
+$textExts = @('.sh', '.php', '.json', '.conf', '.svg', '.md', '.ps1', '.dat')
 Get-ChildItem -Path $pluginDir -Recurse -File | Where-Object { $textExts -contains $_.Extension.ToLower() } | ForEach-Object {
     $raw = [System.IO.File]::ReadAllText($_.FullName)
     $lf = $raw -replace "`r`n", "`n"

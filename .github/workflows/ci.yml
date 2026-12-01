@@ -35,7 +35,7 @@ jobs:
           import pathlib, sys
           bad = []
           for p in pathlib.Path('bimi-manager-cpanel').rglob('*'):
-              if p.is_file() and p.suffix in {'.sh','.php','.json','.conf','.svg','.md'}:
+              if p.is_file() and p.suffix in {'.sh','.php','.json','.conf','.svg','.md','.dat'}:
                   if b'\r\n' in p.read_bytes():
                       bad.append(str(p))
           if bad:

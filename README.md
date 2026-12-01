@@ -1,4 +1,4 @@
-# BIMI Manager for cPanel & WHM (v1.2.0)
+# BIMI Manager for cPanel & WHM (v1.2.1)
 
 CloudLinux 8.10 ve modern cPanel/WHM (Jupiter teması) sunucuları için geliştirilmiş; hem **cPanel hesap kullanıcılarının** hem de **WHM root yöneticisinin** kullanabildiği kurumsal **BIMI (Brand Indicators for Message Identification)** yönetim eklentisi.
 
@@ -7,13 +7,14 @@ CloudLinux 8.10 ve modern cPanel/WHM (Jupiter teması) sunucuları için gelişt
 ## İçindekiler
 
 - [Öne Çıkan Özellikler](#öne-çıkan-özellikler)
-- [v1.1.0 Güvenlik ve Mimari İyileştirmeleri](#v110-güvenlik-ve-mimari-iyileştirmeleri)
+- [Güvenlik ve Mimari Sürüm Notları (v1.1.0–v1.2.1)](#v110-güvenlik-ve-mimari-iyileştirmeleri)
 - [Mimari ve Güvenlik İlkeleri](#mimari-ve-güvenlik-ilkeleri)
 - [Depo Yapısı](#depo-yapısı)
 - [Kurulum Adımları (CloudLinux 8.10 / WHM-cPanel)](#kurulum-adımları-cloudlinux-810--whm-cpanel)
 - [Harici DNS Sağlayıcıları Nasıl Yönetilir?](#harici-dns-sağlayıcıları-nasıl-yönetilir)
 - [Kaldırma](#kaldırma)
 - [Otomatik Testler ve CI](#otomatik-testler-ve-ci)
+- Detaylı sürüm geçmişi için [CHANGELOG.md](CHANGELOG.md) dosyasına bakın.
 
 ---
 
@@ -50,6 +51,11 @@ CloudLinux 8.10 ve modern cPanel/WHM (Jupiter teması) sunucuları için gelişt
   - `bimi_sanitize_rel_dir()` geçersiz karakter ve `..` geçişlerinde sessizce temizlemek yerine açık hata ile reddeder.
   - `VmcValidator` tek seviyeli joker SAN eşleşmesi, `try/finally` geçici dosya temizliği ve `/var/cpanel/bimi_manager/vmc-roots.pem` önceliklendirmesi eklendi; `DnsInspector` alt alan adı yerel zone'larının üst organizasyon domain DMARC denetimini gizlemesi düzeltildi.
   - `ExternalDnsManager` Cloudflare/Hetzner/DigitalOcean için tam sayfalama (`pagination`) ve çift kayıt temizliği eklendi; `SvgTinyPsValidator` UTF-8 `<title>` kesmesi ve satır içi `style="fill:url(#id)"` desteği kazandı; `WhmAdapter::execBin()` `stream_select()` ile büyük STDOUT/STDERR deadlock riskinden arındırıldı; `install.sh` kendi paket dizininden çalışırken kendini silme hatası ve `uninstall.sh --purge-config` hesap bazlı `~/.bimi_manager` temizliği düzeltildi; eksik EN çeviri anahtarları tamamlandı.
+- **v1.2.1 BIMI/DMARC/VMC Standartları, TXT Koruması ve Kapsamlı Test Paketi (ayrıntılar için [CHANGELOG.md](CHANGELOG.md)):**
+  - **BIMI Dışı TXT Koruması:** cPanel, WHM, Cloudflare, Hetzner, DigitalOcean ve Bunny.net üzerinde yalnızca `DnsZoneHelper::validateBimiTxt()` doğrulamasını geçen gerçek BIMI kayıtları güncellenir veya silinir; aynı `_bimi` adresindeki doğrulama TXT kayıtlarına dokunulmaz.
+  - **Katı BIMI TXT & PSL DMARC Motoru:** `v=BIMI1` ilk etiket zorunluluğu, yineleme/URL denetimi, çevrimdışı + `/var/cpanel/bimi_manager/public_suffix_list.dat` üzerinden güncellenebilir Public Suffix List çözümlemesi (`scripts/update_psl.php`), geçersiz `p=`/`sp=`/`pct=` ve yinelenen DMARC etiket tespiti eklendi.
+  - **MVA Kök Ayrımı, Gömülü SVG Logotype ve CRL/OCSP:** Genel sistem CA zinciri ile yetkili BIMI MVA kök paketi (`/var/cpanel/bimi_manager/vmc-roots.pem`) ayrıldı; `1.3.6.1.5.5.7.1.12` içindeki gömülü SVG (`SVG`/`SVGZ`) doğrulanır; `1.3.6.1.4.1.53087.1.13` OID ile VMC/CMC ayrımı ve SSRF korumalı OCSP/CRL iptal kontrolü yapılır (kontrol edilemediğinde `unchecked` uyarısı gösterilir).
+  - **SVG Tiny-PS Kapalı İzin Listesi & Kilitli Depo:** Kapalı element izin listesi (`<clipPath>`/`<filter>`/`<a>` vb. engelli), `install.sh` PHP eklenti (`dom`, `curl`, `openssl`, `json`) ve yazılabilir dizin ön kontrolleri, `hooks/postupcp.sh` içinde `sync_features.php` kontrolü, `SettingsStore` `flock()` eşzamanlı yazma kilidi ve bağımsız `tests/suites/` test paketleri eklendi.
 
 ---
 
@@ -74,10 +80,14 @@ flowchart LR
 ```text
 .
 ├── README.md                              # Ana dokümantasyon ve kurulum rehberi
+├── CHANGELOG.md                           # Sürüm değişiklik günlüğü
 ├── .github/workflows/ci.yml               # PHP 8.1/8.2/8.3 lint, bash -n, LF ve test CI akışı
-├── tests/run.php                          # Tekrar çalıştırılabilir birim ve entegrasyon testleri
-├── bimi-manager-cpanel-v1.2.0.zip         # Doğrudan sunucuya yüklenebilir kurulum ZIP paketi
-├── bimi-manager-cpanel-v1.2.0.zip.sha256  # SHA-256 bütünlük doğrulama dosyası
+├── tests/
+│   ├── run.php                            # Tüm test gruplarını çalıştıran ana koşucu
+│   ├── lib/TestHarness.php                # Ortak doğrulama yardımcıları
+│   └── suites/                            # Bağımsız DNS, DMARC, Sertifika, SVG ve Güvenlik testleri
+├── bimi-manager-cpanel-v1.2.1.zip         # Doğrudan sunucuya yüklenebilir kurulum ZIP paketi
+├── bimi-manager-cpanel-v1.2.1.zip.sha256  # SHA-256 bütünlük doğrulama dosyası
 ├── bimi-manager-cpanel/                   # Ana üretim eklenti paketi (cPanel + WHM)
 │   ├── install.json
 │   ├── install.sh
@@ -86,9 +96,9 @@ flowchart LR
 │   ├── bimi_manager.png
 │   ├── cpanel/index.live.php
 │   ├── whm/{bimi_manager.conf,index.php}
-│   ├── lib/                               # Paylaşılan çekirdek PHP modülleri
+│   ├── lib/                               # Paylaşılan çekirdek PHP modülleri & veri (PSL)
 │   ├── hooks/postupcp.sh
-│   ├── scripts/{sync_features.php,build_zip.sh,build_zip.ps1}
+│   ├── scripts/{sync_features.php,update_psl.php,build_zip.sh,build_zip.ps1}
 │   └── README.md
 └── BIMI-Manager-cPanel-Preview/           # İlk prototip/önizleme sürümü (referans)
 ```
@@ -101,10 +111,10 @@ flowchart LR
 
 ```bash
 cd /root
-curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.2.0.zip
-curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.2.0.zip.sha256
-sha256sum -c bimi-manager-cpanel-v1.2.0.zip.sha256
-unzip -o bimi-manager-cpanel-v1.2.0.zip
+curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.2.1.zip
+curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.2.1.zip.sha256
+sha256sum -c bimi-manager-cpanel-v1.2.1.zip.sha256
+unzip -o bimi-manager-cpanel-v1.2.1.zip
 cd bimi-manager-cpanel
 bash install.sh
 ```

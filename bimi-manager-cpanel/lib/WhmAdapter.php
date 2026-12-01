@@ -415,7 +415,11 @@ class WhmAdapter implements AdapterInterface
 
         $matchingIndices = [];
         foreach ($parsed['records'] as $rec) {
-            if ($rec['record_type'] === 'TXT' && $rec['fqdn'] === $targetFqdn && $rec['line_index'] >= 0) {
+            if ($rec['record_type'] === 'TXT'
+                && $rec['fqdn'] === $targetFqdn
+                && $rec['line_index'] >= 0
+                && DnsZoneHelper::isBimiTxtRecord((string)($rec['value'] ?? ''))
+            ) {
                 $matchingIndices[] = $rec['line_index'];
             }
         }
@@ -458,10 +462,13 @@ class WhmAdapter implements AdapterInterface
             return ['ok' => true, 'action' => $action, 'message' => 'WHM DNS zone updated (' . $targetFqdn . ').'];
         }
 
-        // Fallback via --input=json stdin
-        $jsonRes = $this->callWhmApi('mass_edit_dns_zone', $payload, true);
-        if ($jsonRes['ok']) {
-            return ['ok' => true, 'action' => $action, 'message' => 'WHM DNS zone updated (' . $targetFqdn . ').'];
+        // Controlled fallback via --input=json stdin ONLY if primary CLI arg parsing failed (not on zone/serial/auth errors)
+        $jsonRes = ['ok' => false, 'reason' => ''];
+        if (self::shouldRetryWithJsonStdin($res['reason'])) {
+            $jsonRes = $this->callWhmApi('mass_edit_dns_zone', $payload, true);
+            if ($jsonRes['ok']) {
+                return ['ok' => true, 'action' => $action, 'message' => 'WHM DNS zone updated (' . $targetFqdn . ').'];
+            }
         }
 
         return ['ok' => false, 'action' => 'error', 'message' => 'WHM DNS update failed: ' . ($res['reason'] ?: $jsonRes['reason'])];
@@ -483,7 +490,11 @@ class WhmAdapter implements AdapterInterface
 
         $removeIndices = [];
         foreach ($parsed['records'] as $rec) {
-            if ($rec['record_type'] === 'TXT' && $rec['fqdn'] === $targetFqdn && $rec['line_index'] >= 0) {
+            if ($rec['record_type'] === 'TXT'
+                && $rec['fqdn'] === $targetFqdn
+                && $rec['line_index'] >= 0
+                && DnsZoneHelper::isBimiTxtRecord((string)($rec['value'] ?? ''))
+            ) {
                 $removeIndices[] = $rec['line_index'];
             }
         }
@@ -499,13 +510,24 @@ class WhmAdapter implements AdapterInterface
             $payload['serial'] = $parsed['serial'];
         }
         $res = $this->callWhmApi('mass_edit_dns_zone', $payload, false);
-        if (!$res['ok']) {
+        if (!$res['ok'] && self::shouldRetryWithJsonStdin($res['reason'])) {
             $res = $this->callWhmApi('mass_edit_dns_zone', $payload, true);
         }
         if ($res['ok']) {
             return ['ok' => true, 'message' => 'Deleted BIMI TXT record (' . $targetFqdn . ').'];
         }
         return ['ok' => false, 'message' => 'Failed to delete BIMI TXT record: ' . $res['reason']];
+    }
+
+    private static function shouldRetryWithJsonStdin(string $reason): bool
+    {
+        if ($reason === '') {
+            return false;
+        }
+        return stripos($reason, 'serial') === false
+            && stripos($reason, 'permission') === false
+            && stripos($reason, 'not owned') === false
+            && (bool)preg_match('/(?:argument|parameter|parse|encoding|usage|json)/i', $reason);
     }
 
     public function saveLogoFile(string $domain, string $relativeDir, string $filename, string $svgContent): array

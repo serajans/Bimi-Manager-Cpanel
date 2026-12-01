@@ -183,23 +183,124 @@ class DnsZoneHelper
         return 'v=BIMI1; l=' . $logoUrl . '; a=';
     }
 
+    public static function isBimiTxtRecord(string $txt): bool
+    {
+        return self::parseBimiTxt($txt) !== null;
+    }
+
+    /**
+     * Strictly parses and validates a BIMI DNS TXT assertion record per draft-blank-ietf-bimi.
+     * Enforces:
+     * - v=BIMI1 must be the very first tag (case-sensitive v=BIMI1)
+     * - No duplicate tag names or malformed tag syntax
+     * - Required l= tag; non-empty l= and a= must be valid HTTPS URLs
+     * - Unknown valid tag=value tags are ignored gracefully per BIMI spec
+     *
+     * @return array{ok:bool,record:?array{raw:string,v:string,l:string,a:string,declined:bool,unknown_tags:array<int,string>},errors:array<int,string>,warnings:array<int,string>}
+     */
+    public static function validateBimiTxt(string $txt): array
+    {
+        $rawTrimmed = trim($txt);
+        if ($rawTrimmed === '') {
+            return ['ok' => false, 'record' => null, 'errors' => ['Empty BIMI TXT record.'], 'warnings' => []];
+        }
+
+        $segments = explode(';', $rawTrimmed);
+        $lastIdx = count($segments) - 1;
+        $tags = [];
+        $tagOrder = [];
+        $unknownTags = [];
+        $errors = [];
+        $warnings = [];
+
+        foreach ($segments as $idx => $segment) {
+            $trimmed = trim($segment);
+            if ($trimmed === '') {
+                if ($idx === $lastIdx) {
+                    continue; // Trailing semicolon is permitted
+                }
+                $errors[] = 'Malformed empty tag segment in BIMI TXT record.';
+                continue;
+            }
+            if (!preg_match('/^([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(.*)$/s', $trimmed, $m)) {
+                $errors[] = 'Invalid tag-value segment syntax: "' . $trimmed . '".';
+                continue;
+            }
+            $tagRaw = $m[1];
+            $tag = strtolower($tagRaw);
+            $val = trim($m[2]);
+
+            if (isset($tags[$tag])) {
+                $errors[] = 'Duplicate BIMI tag "' . $tag . '=".';
+                continue;
+            }
+
+            if (empty($tagOrder)) {
+                if ($tagRaw !== 'v' || $val !== 'BIMI1') {
+                    $errors[] = 'Mandatory v=BIMI1 tag must be exact and appear first in the BIMI record.';
+                }
+            }
+
+            $tagOrder[] = $tag;
+            $tags[$tag] = $val;
+
+            if (!in_array($tag, ['v', 'l', 'a'], true)) {
+                $unknownTags[] = $tag;
+            }
+        }
+
+        if (empty($tagOrder)) {
+            $errors[] = 'No valid BIMI tags found.';
+        } elseif (!isset($tags['v']) || $tags['v'] !== 'BIMI1') {
+            $errors[] = 'Missing or invalid v=BIMI1 version tag.';
+        }
+
+        if (!array_key_exists('l', $tags)) {
+            $errors[] = 'Missing required l= logo URL tag.';
+        }
+
+        $l = (string)($tags['l'] ?? '');
+        $a = (string)($tags['a'] ?? '');
+        $declined = (array_key_exists('l', $tags) && $l === '' && $a === '');
+
+        if ($l !== '' && !bimi_valid_https_url($l)) {
+            $errors[] = 'Invalid l= tag URL (must be a valid HTTPS URL without unsafe schemes or spaces).';
+        }
+        if ($l === '' && $a !== '') {
+            $errors[] = 'Tag a= cannot be non-empty when l= logo URL is empty.';
+        }
+        if ($a !== '' && !bimi_valid_https_url($a)) {
+            $errors[] = 'Invalid a= certificate URL (must be a valid HTTPS URL).';
+        }
+        if ($declined) {
+            $warnings[] = 'Domain publishes a BIMI opt-out / declined assertion (l= empty).';
+        } elseif (!array_key_exists('a', $tags) || $a === '') {
+            $warnings[] = 'Authority evidence URL (a=) is empty; some mailbox providers require a VMC/CMC.';
+        }
+
+        $errors = array_values(array_unique($errors));
+        if (!empty($errors)) {
+            return ['ok' => false, 'record' => null, 'errors' => $errors, 'warnings' => $warnings];
+        }
+
+        return [
+            'ok' => true,
+            'record' => [
+                'raw' => $txt,
+                'v' => 'BIMI1',
+                'l' => $l,
+                'a' => $a,
+                'declined' => $declined,
+                'unknown_tags' => $unknownTags,
+            ],
+            'errors' => [],
+            'warnings' => $warnings,
+        ];
+    }
+
     public static function parseBimiTxt(string $txt): ?array
     {
-        if (!preg_match('/(?:^|;)\s*v\s*=\s*BIMI1\b/i', $txt)) {
-            return null;
-        }
-        $l = '';
-        $a = '';
-        if (preg_match('/(?:^|;)\s*l\s*=\s*([^;\s]+)/i', $txt, $lm)) {
-            $l = trim($lm[1]);
-        }
-        if (preg_match('/(?:^|;)\s*a\s*=\s*([^;\s]*)/i', $txt, $am)) {
-            $a = trim($am[1]);
-        }
-        return [
-            'raw' => $txt,
-            'l' => $l,
-            'a' => $a,
-        ];
+        $validated = self::validateBimiTxt($txt);
+        return $validated['ok'] ? $validated['record'] : null;
     }
 }
