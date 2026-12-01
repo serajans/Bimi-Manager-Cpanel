@@ -1,4 +1,4 @@
-# BIMI Manager for cPanel & WHM (v1.1.2)
+# BIMI Manager for cPanel & WHM (v1.2.0)
 
 CloudLinux 8.10 ve modern cPanel/WHM (Jupiter teması) sunucuları için geliştirilmiş; hem **cPanel hesap kullanıcılarının** hem de **WHM root yöneticisinin** kullanabildiği kurumsal **BIMI (Brand Indicators for Message Identification)** yönetim eklentisi.
 
@@ -43,6 +43,13 @@ CloudLinux 8.10 ve modern cPanel/WHM (Jupiter teması) sunucuları için gelişt
 - **Tekrar Çalıştırılabilir Test Paketi ve GitHub Actions CI:** `tests/run.php` ve `.github/workflows/ci.yml` eklendi.
 - **v1.1.1 Ek Sertleştirmeleri:** `WhmAdapter::mass_edit_dns_zone` için resmi `whmapi1` CLI argüman sırası birincil hale getirildi; `CpanelAdapter` ve `WhmAdapter` `saveLogoFile()` için ortak `bimi_save_docroot_svg()` symlink/`realpath` koruması eklendi; `WhmAdapter` kullanıcı adı doğrulaması (`^[a-z0-9][a-z0-9_-]{0,31}$`) ve `listaccts` homedir güvenliği sıkılaştırıldı; `CpanelAdapter` domain/homedir önbellekleme ve API2 fail-closed `event.result` kontrolü eklendi; `bimi_is_blocked_ip` içine `fec0::/10`, Teredo (`2001::/32`), 6to4 (`2002::/16`) ve NAT64 (`64:ff9b::/96`) eklendi; literal IP'lerde `CURLOPT_RESOLVE` atlandı.
 - **v1.1.2 Entrypoint & Hook Sertleştirmeleri:** `cpanel/index.live.php` ve `whm/index.php` içinde `header()`/`footer()` `try/catch/finally` içine alındı, ham istisna detayları `error_log` ile sunucu loguna yönlendirildi, `is_readable()` kontrolü eklendi; `SettingsStore::forCpanelUser()` geçersiz/boş home dizininde `/tmp` yerine fail-closed hata veriyor; `hooks/postupcp.sh` `lib/` dizinini tam yeniliyor, `WHM` `lib/` eksikliğini de denetliyor ve hataları `logger` ile syslog'a kaydediyor.
+- **v1.2.0 Güvenilirlik, Yetki ve Doğrulama Güncellemeleri:**
+  - WHM root modundan cPanel hesap depolarına yazarken `chownToOwner()` ile dizin/dosyalar ilgili cPanel kullanıcısına atanır (`root:root` kilitlenmesi önlenir) ve hesap ev dizinleri önbelleğe alınır.
+  - `UiRenderer` içinde global harici DNS kaydı artık seçili cPanel kullanıcısına değil WHM genel deposuna yazılır; `GET` isteklerinde `config.json` yazılmaz ve sayfa yüklenirken senkron uzaktan SVG HTTP indirmesi yapılmaz (`<img loading="lazy">`).
+  - `SettingsStore::encryptToken()` fail-closed hale getirildi (desteklenen cipher yoksa düz metne düşmez) ve Webhook URL'leri için HTTPS zorunlu doğrulaması eklendi.
+  - `bimi_sanitize_rel_dir()` geçersiz karakter ve `..` geçişlerinde sessizce temizlemek yerine açık hata ile reddeder.
+  - `VmcValidator` tek seviyeli joker SAN eşleşmesi, `try/finally` geçici dosya temizliği ve `/var/cpanel/bimi_manager/vmc-roots.pem` önceliklendirmesi eklendi; `DnsInspector` alt alan adı yerel zone'larının üst organizasyon domain DMARC denetimini gizlemesi düzeltildi.
+  - `ExternalDnsManager` Cloudflare/Hetzner/DigitalOcean için tam sayfalama (`pagination`) ve çift kayıt temizliği eklendi; `SvgTinyPsValidator` UTF-8 `<title>` kesmesi ve satır içi `style="fill:url(#id)"` desteği kazandı; `WhmAdapter::execBin()` `stream_select()` ile büyük STDOUT/STDERR deadlock riskinden arındırıldı; `install.sh` kendi paket dizininden çalışırken kendini silme hatası ve `uninstall.sh --purge-config` hesap bazlı `~/.bimi_manager` temizliği düzeltildi; eksik EN çeviri anahtarları tamamlandı.
 
 ---
 
@@ -69,8 +76,8 @@ flowchart LR
 ├── README.md                              # Ana dokümantasyon ve kurulum rehberi
 ├── .github/workflows/ci.yml               # PHP 8.1/8.2/8.3 lint, bash -n, LF ve test CI akışı
 ├── tests/run.php                          # Tekrar çalıştırılabilir birim ve entegrasyon testleri
-├── bimi-manager-cpanel-v1.1.2.zip         # Doğrudan sunucuya yüklenebilir kurulum ZIP paketi
-├── bimi-manager-cpanel-v1.1.2.zip.sha256  # SHA-256 bütünlük doğrulama dosyası
+├── bimi-manager-cpanel-v1.2.0.zip         # Doğrudan sunucuya yüklenebilir kurulum ZIP paketi
+├── bimi-manager-cpanel-v1.2.0.zip.sha256  # SHA-256 bütünlük doğrulama dosyası
 ├── bimi-manager-cpanel/                   # Ana üretim eklenti paketi (cPanel + WHM)
 │   ├── install.json
 │   ├── install.sh
@@ -94,10 +101,10 @@ flowchart LR
 
 ```bash
 cd /root
-curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.1.2.zip
-curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.1.2.zip.sha256
-sha256sum -c bimi-manager-cpanel-v1.1.2.zip.sha256
-unzip -o bimi-manager-cpanel-v1.1.2.zip
+curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.2.0.zip
+curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.2.0.zip.sha256
+sha256sum -c bimi-manager-cpanel-v1.2.0.zip.sha256
+unzip -o bimi-manager-cpanel-v1.2.0.zip
 cd bimi-manager-cpanel
 bash install.sh
 ```

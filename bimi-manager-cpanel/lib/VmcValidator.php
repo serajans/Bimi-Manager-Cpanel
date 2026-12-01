@@ -231,35 +231,52 @@ class VmcValidator
             return false;
         }
 
+        $vmcRootsPath = '/var/cpanel/bimi_manager/vmc-roots.pem';
+        $usingPinnedMvaBundle = (count($caFiles) === 1 && $caFiles[0] === $vmcRootsPath);
         $untrustedTemp = null;
-        if (count($chainPems) > 1) {
-            $intermediates = implode("\n", array_slice($chainPems, 1)) . "\n";
-            $tmp = @tempnam(sys_get_temp_dir(), 'bimi_chain_');
-            if (is_string($tmp) && @file_put_contents($tmp, $intermediates) !== false) {
-                $untrustedTemp = $tmp;
-            }
-        }
-
         $purposeOk = false;
-        if ($untrustedTemp !== null) {
-            $res = @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $caFiles, $untrustedTemp);
-            @unlink($untrustedTemp);
+        try {
+            if (count($chainPems) > 1) {
+                $intermediates = implode("\n", array_slice($chainPems, 1)) . "\n";
+                $tmp = @tempnam(sys_get_temp_dir(), 'bimi_chain_');
+                if (is_string($tmp) && @file_put_contents($tmp, $intermediates) !== false) {
+                    $untrustedTemp = $tmp;
+                }
+            }
+
+            if ($untrustedTemp !== null) {
+                $res = @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $caFiles, $untrustedTemp);
+            } else {
+                $res = @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $caFiles);
+            }
             $purposeOk = ($res === true || $res === 1);
-        } else {
-            $res = @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $caFiles);
-            $purposeOk = ($res === true || $res === 1);
+        } finally {
+            if ($untrustedTemp !== null && is_file($untrustedTemp)) {
+                @unlink($untrustedTemp);
+            }
         }
 
         if (!$purposeOk) {
             $errors[] = $lang === 'en'
                 ? 'Certificate trust chain verification against trusted CA roots failed (untrusted or incomplete chain).'
                 : 'Sertifika güven zinciri güvenilir CA köklerine karşı doğrulanamadı (güvensiz veya eksik ara zincir).';
+            if ($caBundlePaths === null && !$usingPinnedMvaBundle) {
+                $warnings[] = $lang === 'en'
+                    ? 'Tip: Place authorized BIMI MVA root certificates in ' . $vmcRootsPath . ' for dedicated VMC/CMC root validation.'
+                    : 'İpucu: Özel VMC/CMC kök doğrulaması için yetkili BIMI MVA kök sertifikalarını ' . $vmcRootsPath . ' dosyasına ekleyebilirsiniz.';
+            }
             return false;
         }
 
-        $warnings[] = $lang === 'en'
-            ? 'Note: Chain verified against system/configured CA roots; confirm issuer is an authorized BIMI Mark Verifying Authority (MVA).'
-            : 'Not: Zincir sistemdeki/yapılandırılmış CA kökleriyle doğrulandı; sertifika sağlayıcısının yetkili bir BIMI MVA (DigiCert, Entrust vb.) olduğunu doğrulayın.';
+        if ($usingPinnedMvaBundle) {
+            $warnings[] = $lang === 'en'
+                ? 'Note: Chain verified against pinned BIMI MVA root bundle (' . $vmcRootsPath . ').'
+                : 'Not: Zincir sabitlenmiş BIMI MVA kök paketiyle (' . $vmcRootsPath . ') doğrulandı.';
+        } else {
+            $warnings[] = $lang === 'en'
+                ? 'Note: Chain verified against system CA roots; install ' . $vmcRootsPath . ' to pin authorized BIMI MVA roots.'
+                : 'Not: Zincir sistemdeki CA kökleriyle doğrulandı; yalnızca yetkili BIMI MVA köklerini sabitlemek için ' . $vmcRootsPath . ' oluşturabilirsiniz.';
+        }
         return true;
     }
 
@@ -269,12 +286,13 @@ class VmcValidator
     private static function discoverCaBundles(?array $override = null): array
     {
         if ($override !== null) {
-            return array_values(array_filter($override, static function (string $p): bool {
-                return is_file($p) && is_readable($p);
-            }));
+            return array_values(array_filter($override, [self::class, 'isReadableBundle']));
+        }
+        $vmcRoots = '/var/cpanel/bimi_manager/vmc-roots.pem';
+        if (self::isReadableBundle($vmcRoots)) {
+            return [$vmcRoots];
         }
         $candidates = [
-            '/var/cpanel/bimi_manager/vmc-roots.pem',
             '/etc/pki/tls/certs/ca-bundle.crt',
             '/etc/ssl/certs/ca-bundle.crt',
             '/etc/ssl/certs/ca-certificates.crt',
@@ -282,24 +300,46 @@ class VmcValidator
         ];
         $found = [];
         foreach ($candidates as $path) {
-            if (is_file($path) && is_readable($path)) {
+            if (self::isReadableBundle($path)) {
                 $found[] = $path;
             }
         }
         return $found;
     }
 
+    private static function isReadableBundle(string $path): bool
+    {
+        if (!is_file($path)) {
+            return false;
+        }
+        if (is_readable($path)) {
+            return true;
+        }
+        $fh = @fopen($path, 'rb');
+        if (is_resource($fh)) {
+            fclose($fh);
+            return true;
+        }
+        return false;
+    }
+
     private static function domainMatchesSan(string $domain, array $sanDomains): bool
     {
+        $domain = strtolower(rtrim($domain, '.'));
         foreach ($sanDomains as $san) {
+            $san = strtolower(rtrim((string)$san, '.'));
             if ($san === $domain) {
                 return true;
             }
             if (bimi_starts_with($san, '*.')) {
                 $base = substr($san, 2);
                 $suffix = '.' . $base;
-                if (substr($domain, -strlen($suffix)) === $suffix) {
-                    return true;
+                $suffixLen = strlen($suffix);
+                if ($base !== '' && strlen($domain) > $suffixLen && substr($domain, -$suffixLen) === $suffix) {
+                    $prefix = substr($domain, 0, -$suffixLen);
+                    if ($prefix !== '' && strpos($prefix, '.') === false) {
+                        return true;
+                    }
                 }
             }
         }

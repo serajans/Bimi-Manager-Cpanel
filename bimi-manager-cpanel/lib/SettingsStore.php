@@ -8,13 +8,15 @@ declare(strict_types=1);
 class SettingsStore
 {
     private string $baseDir;
+    private ?string $ownerUser;
     private string $configFile;
     private string $secretFile;
     private string $encKeyFile;
     private string $auditFile;
 
-    public function __construct(?string $baseDir = null)
+    public function __construct(?string $baseDir = null, ?string $ownerUser = null)
     {
+        $this->ownerUser = ($ownerUser !== null && trim($ownerUser) !== '') ? trim($ownerUser) : null;
         if ($baseDir !== null && $baseDir !== '') {
             $this->baseDir = rtrim($baseDir, '/\\');
         } else {
@@ -35,13 +37,13 @@ class SettingsStore
         return new self('/var/cpanel/bimi_manager');
     }
 
-    public static function forCpanelUser(?string $homeDir = null): self
+    public static function forCpanelUser(?string $homeDir = null, ?string $ownerUser = null): self
     {
         $home = ($homeDir !== null && trim($homeDir) !== '') ? trim($homeDir) : self::detectHomeDir();
         if ($home === '' || !is_dir($home) || is_link($home)) {
             throw new RuntimeException('Cannot resolve valid cPanel user home directory.');
         }
-        return new self(rtrim($home, '/\\') . DIRECTORY_SEPARATOR . '.bimi_manager');
+        return new self(rtrim($home, '/\\') . DIRECTORY_SEPARATOR . '.bimi_manager', $ownerUser);
     }
 
     private static function detectHomeDir(): string
@@ -62,15 +64,45 @@ class SettingsStore
         return '';
     }
 
+    /**
+     * When WHM root initializes or writes inside a cPanel account store,
+     * ensure directory and files belong to that account user rather than root:root.
+     */
+    private function chownToOwner(string $path): void
+    {
+        if (DIRECTORY_SEPARATOR !== '/' || $this->ownerUser === null || $this->ownerUser === '') {
+            return;
+        }
+        if (!function_exists('posix_geteuid') || posix_geteuid() !== 0 || !function_exists('posix_getpwnam')) {
+            return;
+        }
+        $pw = @posix_getpwnam($this->ownerUser);
+        if (!is_array($pw) || !isset($pw['uid'], $pw['gid'])) {
+            return;
+        }
+        clearstatcache(true, $path);
+        if (is_link($path)) {
+            return;
+        }
+        @chown($path, (int)$pw['uid']);
+        @chgrp($path, (int)$pw['gid']);
+    }
+
     private function ensureDir(): bool
     {
         if (is_link($this->baseDir)) {
             return false;
         }
-        if (is_dir($this->baseDir)) {
-            return true;
+        if (!is_dir($this->baseDir)) {
+            if (!@mkdir($this->baseDir, 0700, true)) {
+                return false;
+            }
         }
-        return @mkdir($this->baseDir, 0700, true);
+        if (DIRECTORY_SEPARATOR === '/') {
+            @chmod($this->baseDir, 0700);
+        }
+        $this->chownToOwner($this->baseDir);
+        return true;
     }
 
     private function isSafeRegularPath(string $path): bool
@@ -96,10 +128,12 @@ class SettingsStore
         if (DIRECTORY_SEPARATOR === '/') {
             @chmod($tmp, 0600);
         }
+        $this->chownToOwner($tmp);
         if (!@rename($tmp, $path)) {
             @unlink($tmp);
             return false;
         }
+        $this->chownToOwner($path);
         return true;
     }
 
@@ -151,7 +185,7 @@ class SettingsStore
         }
         $key = $this->getOrCreateEncKey();
         if (strlen($key) !== 32) {
-            return $plain;
+            throw new RuntimeException('Failed to initialize encryption key for API token storage.');
         }
         if (function_exists('sodium_crypto_secretbox')) {
             try {
@@ -159,7 +193,7 @@ class SettingsStore
                 $cipher = sodium_crypto_secretbox($plain, $nonce, $key);
                 return 'enc:sodium:' . base64_encode($nonce . $cipher);
             } catch (Throwable $e) {
-                // fallback below
+                // try OpenSSL AES-256-GCM next
             }
         }
         if (function_exists('openssl_encrypt') && in_array('aes-256-gcm', openssl_get_cipher_methods(), true)) {
@@ -171,10 +205,10 @@ class SettingsStore
                     return 'enc:aes256gcm:' . base64_encode($iv . $tag . $cipher);
                 }
             } catch (Throwable $e) {
-                // fallback to plain 0600 file
+                // fail closed below
             }
         }
-        return $plain;
+        throw new RuntimeException('No supported authenticated cipher (libsodium or OpenSSL AES-256-GCM) available to encrypt API token.');
     }
 
     private function decryptToken(string $stored): string
@@ -259,13 +293,24 @@ class SettingsStore
         }
         $target['provider'] = $provider;
         $target['email'] = trim((string)($input['email'] ?? ''));
-        $target['webhook_url'] = trim((string)($input['webhook_url'] ?? ''));
+        $webhookUrl = trim((string)($input['webhook_url'] ?? ''));
+        if ($provider === 'webhook' && !bimi_valid_https_url($webhookUrl)) {
+            return false;
+        }
+        if ($webhookUrl !== '' && !bimi_valid_https_url($webhookUrl)) {
+            $webhookUrl = '';
+        }
+        $target['webhook_url'] = $webhookUrl;
         $target['zone_id'] = trim((string)($input['zone_id'] ?? ''));
 
         if (!empty($input['clear_token'])) {
             $target['api_token'] = '';
         } elseif (isset($input['api_token']) && trim((string)$input['api_token']) !== '') {
-            $target['api_token'] = $this->encryptToken(trim((string)$input['api_token']));
+            try {
+                $target['api_token'] = $this->encryptToken(trim((string)$input['api_token']));
+            } catch (Throwable $e) {
+                return false;
+            }
         }
 
         if ($domainKey !== '') {
@@ -291,12 +336,15 @@ class SettingsStore
         ], JSON_UNESCAPED_SLASHES) . "\n";
 
         if (is_file($this->auditFile) && @filesize($this->auditFile) > 1048576) {
-            @rename($this->auditFile, $this->auditFile . '.1');
+            if (@rename($this->auditFile, $this->auditFile . '.1')) {
+                $this->chownToOwner($this->auditFile . '.1');
+            }
         }
         @file_put_contents($this->auditFile, $line, FILE_APPEND | LOCK_EX);
         if (DIRECTORY_SEPARATOR === '/') {
             @chmod($this->auditFile, 0600);
         }
+        $this->chownToOwner($this->auditFile);
     }
 
     /**

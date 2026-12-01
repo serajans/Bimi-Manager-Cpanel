@@ -185,8 +185,10 @@ t_assert($createSub['ok'] && $createSub['action'] === 'created', 'CpanelAdapter 
 $mockCpanel->hasExistingBimi = true;
 $updateSub = $cp->upsertBimiTxtRecord('mail.alice.com', 'default', 'v=BIMI1; l=https://mail.alice.com/logo2.svg; a=');
 t_assert($updateSub['ok'] && $updateSub['action'] === 'updated', 'CpanelAdapter updates existing BIMI TXT via mass_edit_zone');
-$saveSvg = $cp->saveLogoFile('alice.com', '../.well-known/bimi', '../evil.svg', '<svg/>');
-t_assert($saveSvg['ok'] && $saveSvg['url'] === 'https://alice.com/.well-known/bimi/evil.svg', 'CpanelAdapter sanitizes traversal in directory and filename');
+$badDirSave = $cp->saveLogoFile('alice.com', '../.well-known/bimi', 'evil.svg', '<svg/>');
+t_assert(!$badDirSave['ok'], 'CpanelAdapter rejects directory traversal in svg_dir');
+$saveSvg = $cp->saveLogoFile('alice.com', '.well-known/bimi', '../evil.svg', '<svg/>');
+t_assert($saveSvg['ok'] && $saveSvg['url'] === 'https://alice.com/.well-known/bimi/evil.svg', 'CpanelAdapter saves valid dir and sanitizes filename traversal');
 
 // API2 missing event.result must fail closed
 $mockCpanel->api2MissingEvent = true;
@@ -384,14 +386,14 @@ CNF;
 
         // CA-signed regular TLS cert (missing BIMI EKU & Logotype) must be rejected
         $tlsCsr = openssl_csr_new(['commonName' => 'example.com'], $selfKey, ['config' => $cfgPath]);
-        $tlsCert = openssl_csr_sign($tlsCsr, $caCert, $selfKey, 90, ['config' => $cfgPath, 'x509_extensions' => 'tls_ext'], 3);
+        $tlsCert = openssl_csr_sign($tlsCsr, $caCert, $caKey, 90, ['config' => $cfgPath, 'x509_extensions' => 'tls_ext'], 3);
         openssl_x509_export($tlsCert, $tlsPem);
         $tlsRes = VmcValidator::validatePemContent($tlsPem, 'example.com', 'en', [$caFile]);
         t_assert(!$tlsRes['ok'] && !$tlsRes['cert']['has_bimi_eku'] && !$tlsRes['cert']['has_logotype'], 'VmcValidator rejects non-BIMI TLS certificate missing EKU & Logotype');
 
         // CA-signed VMC cert with BIMI EKU + Logotype + SAN must pass against CA root
         $vmcCsr = openssl_csr_new(['commonName' => 'example.com', 'organizationName' => 'Example Corp'], $selfKey, ['config' => $cfgPath]);
-        $vmcCert = openssl_csr_sign($vmcCsr, $caCert, $selfKey, 90, ['config' => $cfgPath, 'x509_extensions' => 'vmc_ext'], 4);
+        $vmcCert = openssl_csr_sign($vmcCsr, $caCert, $caKey, 90, ['config' => $cfgPath, 'x509_extensions' => 'vmc_ext'], 4);
         openssl_x509_export($vmcCert, $vmcPem);
         $vmcOk = VmcValidator::validatePemContent($vmcPem . "\n" . $caPem, 'example.com', 'en', [$caFile]);
         t_assert($vmcOk['ok'] && $vmcOk['cert']['chain_verified'] && $vmcOk['cert']['has_bimi_eku'] && $vmcOk['cert']['has_logotype'], 'VmcValidator passes valid CA-signed VMC with EKU, Logotype, and verified chain');
@@ -424,13 +426,25 @@ t_assert($cfRes['ok'], 'ExternalDnsManager creates BIMI record on Cloudflare');
 $hookMask = $extMgr->upsertBimiRecord(['provider' => 'hetzner', 'api_token' => 'tok_123'], 'example.com', 'default', 'v=BIMI1; l=https://example.com/logo.svg; a=');
 t_assert(!$hookMask['ok'] && strpos($hookMask['message'], 'tok_123') === false, 'ExternalDnsManager never leaks API token in error messages');
 
-// 10. SettingsStore (atomic, encryption, audit log) + Fail-Closed CSRF
+// 10. SettingsStore (atomic, fail-closed encryption, webhook HTTPS validation, audit log) + Fail-Closed CSRF
 $tmpStoreDir = $testWorkDir . '/store';
 $store = new SettingsStore($tmpStoreDir);
-$s1 = $store->saveExternalDnsConfig(['provider' => 'cloudflare', 'api_token' => 'cf_super_secret_token']);
-$s2 = $store->saveExternalDnsConfig(['provider' => 'cloudflare', 'api_token' => '']);
-$loaded = $store->getExternalDnsConfig('example.com');
-t_assert($s1 && $s2 && $loaded['api_token'] === 'cf_super_secret_token', 'SettingsStore preserves existing API token when blank');
+$hasTokenCipher = function_exists('sodium_crypto_secretbox')
+    || (function_exists('openssl_encrypt') && in_array('aes-256-gcm', openssl_get_cipher_methods(), true));
+if ($hasTokenCipher) {
+    $s1 = $store->saveExternalDnsConfig(['provider' => 'cloudflare', 'api_token' => 'cf_super_secret_token']);
+    $s2 = $store->saveExternalDnsConfig(['provider' => 'cloudflare', 'api_token' => '']);
+    $loaded = $store->getExternalDnsConfig('example.com');
+    $rawCfg = (string)@file_get_contents($tmpStoreDir . '/config.json');
+    t_assert($s1 && $s2 && $loaded['api_token'] === 'cf_super_secret_token', 'SettingsStore preserves existing API token when blank');
+    t_assert(strpos($rawCfg, 'cf_super_secret_token') === false && strpos($rawCfg, 'enc:') !== false, 'SettingsStore encrypts API token and never stores plaintext on disk');
+} else {
+    $failSave = $store->saveExternalDnsConfig(['provider' => 'cloudflare', 'api_token' => 'cf_super_secret_token']);
+    t_assert(!$failSave, 'SettingsStore fails closed when no encryption cipher is available');
+    t_skip('Live token encryption roundtrip requires libsodium or OpenSSL AES-256-GCM');
+}
+t_assert(!$store->saveExternalDnsConfig(['provider' => 'webhook', 'webhook_url' => 'http://plain.example/hook']), 'SettingsStore rejects non-HTTPS webhook_url');
+t_assert($store->saveExternalDnsConfig(['provider' => 'webhook', 'webhook_url' => 'https://hooks.example.com/bimi']), 'SettingsStore accepts valid HTTPS webhook_url');
 t_assert(SettingsStore::maskSecret('cf_super_secret_token') === 'cf_************ken', 'SettingsStore masks secrets cleanly');
 $store->appendAudit('alice', 'example.com', 'upsert_local_bimi', true, 'default updated');
 $audits = $store->readRecentAudit(5);
@@ -460,26 +474,225 @@ try {
 }
 t_assert($badHomeRejected, 'SettingsStore::forCpanelUser rejects missing home dir instead of using /tmp');
 
-// 11. UiRenderer end-to-end (cPanel + WHM pagination >150 domains)
+// 11. UiRenderer end-to-end (cPanel + WHM pagination >150 domains + GET immutability + WHM global DNS save scope)
+$uiStore = new SettingsStore($testWorkDir . '/ui_store');
 $_SERVER['REQUEST_METHOD'] = 'GET';
 $_GET = ['domain' => 'alice.com', 'lang' => 'tr'];
 $_POST = [];
 ob_start();
-UiRenderer::handleRequest($cp, $store);
+UiRenderer::handleRequest($cp, $uiStore);
 $cpHtml = (string)ob_get_clean();
 t_assert(strpos($cpHtml, 'alice.com') !== false && strpos($cpHtml, 'BIMI Manager') !== false, 'UiRenderer renders cPanel Jupiter view cleanly');
 
+$_GET = ['domain' => 'alice.com', 'lang' => 'en'];
+ob_start();
+UiRenderer::handleRequest($cp, $uiStore);
+$enHtml = (string)ob_get_clean();
+t_assert(
+    !is_file($testWorkDir . '/ui_store/config.json')
+    && strpos($enHtml, 'Zone ID (optional / Cloudflare)') !== false
+    && strpos($enHtml, 'Domain Selection') !== false
+    && strpos($enHtml, 'Sayfa ') === false,
+    'UiRenderer does not mutate config.json on GET lang switch and localizes EN labels cleanly'
+);
+
 $_GET = ['tab' => 'overview', 'page' => '4', 'per_page' => '50', 'lang' => 'en'];
 ob_start();
-UiRenderer::handleRequest($whm, $store);
+UiRenderer::handleRequest($whm, $uiStore);
 $whmPage4 = (string)ob_get_clean();
-t_assert(strpos($whmPage4, 'Showing 151–200 of 200 domains') !== false && strpos($whmPage4, 'dom99.example') !== false, 'UiRenderer WHM overview paginates beyond 150 domains');
+t_assert(strpos($whmPage4, 'Showing 151–200 of 200 domains') !== false && strpos($whmPage4, 'dom99.example') !== false && strpos($whmPage4, '/ page') !== false && strpos($whmPage4, 'Page 4 / 4') !== false, 'UiRenderer WHM overview paginates beyond 150 domains in EN');
 
 $_GET = ['tab' => 'overview', 'q' => 'dom199', 'lang' => 'en'];
 ob_start();
-UiRenderer::handleRequest($whm, $store);
+UiRenderer::handleRequest($whm, $uiStore);
 $whmSearch = (string)ob_get_clean();
 t_assert(strpos($whmSearch, 'dom199.example') !== false && strpos($whmSearch, 'of 1 domains') !== false, 'UiRenderer WHM overview filters across all domains');
+
+$whmGlobStore = new SettingsStore($testWorkDir . '/whm_glob_store');
+$acctHome2 = $testWorkDir . '/home_u2';
+@mkdir($acctHome2, 0700, true);
+$whmScopeMock = new WhmAdapter(static function (string $bin, array $args) use ($acctHome2): array {
+    $joined = implode(' ', $args);
+    if (strpos($joined, 'get_domain_info') !== false) {
+        return ['code' => 0, 'stderr' => '', 'stdout' => json_encode(['metadata' => ['result' => 1], 'data' => ['domains' => [['domain' => 'u2.example', 'user' => 'u2', 'domain_type' => 'main', 'docroot' => $acctHome2 . '/public_html']]]])];
+    }
+    if (strpos($joined, 'accountsummary') !== false) {
+        return ['code' => 0, 'stderr' => '', 'stdout' => json_encode(['metadata' => ['result' => 1], 'data' => ['acct' => [['homedir' => $acctHome2]]]])];
+    }
+    return ['code' => 0, 'stderr' => '', 'stdout' => json_encode(['metadata' => ['result' => 1], 'data' => ['payload' => []]])];
+});
+$csrfWhm = bimi_csrf_token($whmGlobStore, 'whm:root');
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_GET = ['lang' => 'en'];
+$_POST = [
+    'action_save_ext_dns' => '1',
+    'csrf_token' => $csrfWhm,
+    'domain' => 'u2.example',
+    'lang' => 'en',
+    'provider' => 'cloudflare',
+    'api_token' => '',
+    'zone_id' => 'z_global',
+];
+ob_start();
+UiRenderer::handleRequest($whmScopeMock, $whmGlobStore);
+ob_end_clean();
+$globLoaded = $whmGlobStore->getExternalDnsConfig('');
+$userAcctLoaded = (new SettingsStore($acctHome2 . '/.bimi_manager'))->getExternalDnsConfig('u2.example');
+t_assert(
+    $globLoaded['provider'] === 'cloudflare' && $globLoaded['zone_id'] === 'z_global' && $userAcctLoaded['provider'] === 'none',
+    'UiRenderer WHM global external DNS save writes to WHM store when scope_domain_only is unchecked'
+);
+
+$_POST['scope_domain_only'] = '1';
+$_POST['zone_id'] = 'z_user_only';
+ob_start();
+UiRenderer::handleRequest($whmScopeMock, $whmGlobStore);
+ob_end_clean();
+$userAcctLoaded2 = (new SettingsStore($acctHome2 . '/.bimi_manager'))->getExternalDnsConfig('u2.example');
+$globLoaded2 = $whmGlobStore->getExternalDnsConfig('');
+t_assert(
+    $userAcctLoaded2['provider'] === 'cloudflare' && $userAcctLoaded2['zone_id'] === 'z_user_only' && $globLoaded2['zone_id'] === 'z_global',
+    'UiRenderer WHM scoped external DNS save targets user store only when scope_domain_only is checked'
+);
+$_SERVER['REQUEST_METHOD'] = 'GET';
+$_GET = ['domain' => 'u2.example', 'lang' => 'en'];
+$_POST = [];
+ob_start();
+UiRenderer::handleRequest($whmScopeMock, $whmGlobStore);
+$whmEnManage = (string)ob_get_clean();
+t_assert(
+    strpos($whmEnManage, 'Example BIMI-ready DMARC record') !== false,
+    'UiRenderer renders localized EN DMARC example hint when DMARC is invalid'
+);
+$_GET = [];
+
+// 12. v1.2.0 Hardening Regression Tests
+t_assert(
+    bimi_sanitize_rel_dir('..') === null
+    && bimi_sanitize_rel_dir('../.well-known/bimi') === null
+    && bimi_sanitize_rel_dir('a/b/..') === null
+    && bimi_sanitize_rel_dir('bad dir/!@#') === null
+    && bimi_sanitize_rel_dir('.well-known/bimi') === '.well-known/bimi'
+    && bimi_sanitize_rel_dir('') === '',
+    'bimi_sanitize_rel_dir rejects traversal/unsafe chars and preserves valid relative dirs'
+);
+
+$acctHomeDir = $testWorkDir . '/home_u1';
+@mkdir($acctHomeDir, 0700, true);
+$acctSummaryCalls = 0;
+$whmOwner = new WhmAdapter(static function (string $bin, array $args) use (&$acctSummaryCalls, $acctHomeDir): array {
+    $joined = implode(' ', $args);
+    if (strpos($joined, 'accountsummary') !== false) {
+        $acctSummaryCalls++;
+        return ['code' => 0, 'stderr' => '', 'stdout' => json_encode(['metadata' => ['result' => 1], 'data' => ['acct' => [['homedir' => $acctHomeDir]]]])];
+    }
+    return ['code' => 1, 'stderr' => '', 'stdout' => ''];
+});
+$sU1a = $whmOwner->getAccountSettingsStore('u1');
+$sU1b = $whmOwner->getAccountSettingsStore('u1');
+$ownerProp = new ReflectionProperty(SettingsStore::class, 'ownerUser');
+$ownerProp->setAccessible(true);
+t_assert(
+    $sU1a instanceof SettingsStore && $sU1b instanceof SettingsStore && $acctSummaryCalls === 1 && $ownerProp->getValue($sU1a) === 'u1',
+    'WhmAdapter::getAccountSettingsStore caches account homedir and passes ownerUser'
+);
+
+$whmReal = new WhmAdapter(null);
+$execMethod = new ReflectionMethod(WhmAdapter::class, 'execBin');
+$execMethod->setAccessible(true);
+$phpCode = 'fwrite(STDOUT, str_repeat("O", 98304)); fwrite(STDERR, str_repeat("E", 98304));';
+$execRes = $execMethod->invoke($whmReal, PHP_BINARY, ['-r', $phpCode], str_repeat('I', 4096));
+t_assert(
+    $execRes['code'] === 0 && strlen($execRes['stdout']) === 98304 && strlen($execRes['stderr']) === 98304,
+    'WhmAdapter::execBin drains large concurrent STDOUT and STDERR without pipe deadlock'
+);
+
+$matchMethod = new ReflectionMethod(VmcValidator::class, 'domainMatchesSan');
+$matchMethod->setAccessible(true);
+t_assert(
+    $matchMethod->invoke(null, 'mail.example.com', ['*.example.com']) === true
+    && $matchMethod->invoke(null, 'a.b.example.com', ['*.example.com']) === false
+    && $matchMethod->invoke(null, 'example.com', ['*.example.com']) === false,
+    'VmcValidator enforces single-label wildcard SAN matching'
+);
+
+t_assert(
+    DnsInspector::resolveOrganizationalDomain('mail.example.com', ['zone' => 'mail.example.com']) === 'example.com'
+    && DnsInspector::resolveOrganizationalDomain('mail.corp.example.co.uk', ['zone' => 'mail.corp.example.co.uk']) === 'example.co.uk',
+    'DnsInspector::resolveOrganizationalDomain does not let subdomain local zones hide parent org domain DMARC'
+);
+
+$extCalls = [];
+$extAdv = new ExternalDnsManager(static function (string $method, string $url) use (&$extCalls): array {
+    $extCalls[] = $method . ' ' . $url;
+    if (strpos($url, 'api.cloudflare.com') !== false) {
+        if ($method === 'GET' && strpos($url, 'zones?name=') !== false) {
+            return ['ok' => true, 'status' => 200, 'body' => json_encode(['success' => true, 'result' => [['id' => 'z1', 'name' => 'example.com']]]), 'error' => ''];
+        }
+        if ($method === 'GET' && strpos($url, '/dns_records') !== false) {
+            return ['ok' => true, 'status' => 200, 'body' => json_encode(['success' => true, 'result' => [['id' => 'cf1'], ['id' => 'cf2']]]), 'error' => ''];
+        }
+        return ['ok' => true, 'status' => 200, 'body' => json_encode(['success' => true, 'result' => ['id' => 'cf1']]), 'error' => ''];
+    }
+    if (strpos($url, 'dns.hetzner.com') !== false) {
+        if ($method === 'GET' && strpos($url, '/zones?name=') !== false) {
+            return ['ok' => true, 'status' => 200, 'body' => json_encode(['zones' => [['id' => 'hz1', 'name' => 'example.com']]]), 'error' => ''];
+        }
+        if ($method === 'GET' && strpos($url, '&page=1&') !== false) {
+            return ['ok' => true, 'status' => 200, 'body' => json_encode(['records' => [['id' => 'o1', 'type' => 'A', 'name' => '@']], 'meta' => ['pagination' => ['page' => 1, 'next_page' => 2, 'last_page' => 2]]]), 'error' => ''];
+        }
+        if ($method === 'GET' && strpos($url, '&page=2&') !== false) {
+            return ['ok' => true, 'status' => 200, 'body' => json_encode(['records' => [['id' => 'hr1', 'type' => 'TXT', 'name' => 'default._bimi'], ['id' => 'hr2', 'type' => 'TXT', 'name' => 'default._bimi']], 'meta' => ['pagination' => ['page' => 2, 'next_page' => null, 'last_page' => 2]]]), 'error' => ''];
+        }
+        return ['ok' => true, 'status' => 200, 'body' => '{}', 'error' => ''];
+    }
+    if (strpos($url, 'api.digitalocean.com') !== false) {
+        if ($method === 'GET' && preg_match('#/v2/domains/example\.com$#', $url)) {
+            return ['ok' => true, 'status' => 200, 'body' => '{}', 'error' => ''];
+        }
+        if ($method === 'GET' && strpos($url, 'page=2') !== false) {
+            return ['ok' => true, 'status' => 200, 'body' => json_encode(['domain_records' => [['id' => 902, 'type' => 'TXT', 'name' => 'default._bimi']]]), 'error' => ''];
+        }
+        if ($method === 'GET' && strpos($url, '/records') !== false) {
+            return ['ok' => true, 'status' => 200, 'body' => json_encode(['domain_records' => [], 'links' => ['pages' => ['next' => 'https://api.digitalocean.com/v2/domains/example.com/records?page=2&type=TXT&name=default._bimi.example.com&per_page=200']]]), 'error' => ''];
+        }
+        return ['ok' => true, 'status' => 200, 'body' => '{}', 'error' => ''];
+    }
+    return ['ok' => false, 'status' => 404, 'body' => '', 'error' => 'unhandled'];
+});
+$cfDedup = $extAdv->upsertBimiRecord(['provider' => 'cloudflare', 'api_token' => 't1'], 'example.com', 'default', 'v=BIMI1; l=https://example.com/logo.svg; a=');
+t_assert(
+    $cfDedup['ok'] && in_array('PUT https://api.cloudflare.com/client/v4/zones/z1/dns_records/cf1', $extCalls, true)
+    && in_array('DELETE https://api.cloudflare.com/client/v4/zones/z1/dns_records/cf2', $extCalls, true),
+    'ExternalDnsManager Cloudflare updates first record and removes duplicates'
+);
+$hzPaged = $extAdv->upsertBimiRecord(['provider' => 'hetzner', 'api_token' => 't2'], 'example.com', 'default', 'v=BIMI1; l=https://example.com/logo.svg; a=');
+t_assert(
+    $hzPaged['ok'] && in_array('PUT https://dns.hetzner.com/api/v1/records/hr1', $extCalls, true)
+    && in_array('DELETE https://dns.hetzner.com/api/v1/records/hr2', $extCalls, true),
+    'ExternalDnsManager Hetzner paginates across pages and deduplicates matching TXT records'
+);
+$doDel = $extAdv->deleteBimiRecord(['provider' => 'digitalocean', 'api_token' => 't3'], 'example.com', 'default');
+$doQueriedFqdn = false;
+foreach ($extCalls as $c) {
+    if (strpos($c, 'api.digitalocean.com/v2/domains/example.com/records?type=TXT&name=default._bimi.example.com&per_page=200') !== false) {
+        $doQueriedFqdn = true;
+    }
+}
+t_assert(
+    $doDel['ok'] && $doQueriedFqdn && in_array('DELETE https://api.digitalocean.com/v2/domains/example.com/records/902', $extCalls, true),
+    'ExternalDnsManager DigitalOcean filters by FQDN name, paginates links.pages.next, and deletes records'
+);
+
+$longTrTitle = 'Şirketimizin Özel Çok Uzun Türkçe Marka Logosu Başlığı Deneme Metni 1234567890';
+$gradSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><defs><linearGradient id="g1"><stop offset="0%" stop-color="#0f4c81"/></linearGradient></defs><rect width="128" height="128" style="fill:url(#g1);stroke:#ffffff"/></svg>';
+$gradNorm = SvgTinyPsValidator::normalizeToTinyPs($gradSvg, $longTrTitle, 'tr');
+t_assert(
+    $gradNorm['ok'] && preg_match('//u', $gradNorm['svg']) === 1 && strpos($gradNorm['svg'], 'fill="url(#g1)"') !== false,
+    'SvgTinyPsValidator preserves internal url(#id) gradients and safely truncates UTF-8 <title>'
+);
+$badStyleUrl = SvgTinyPsValidator::normalizeToTinyPs('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" style="fill:url(https://evil.com/x)"/></svg>', 'evil', 'en');
+t_assert(!$badStyleUrl['ok'], 'SvgTinyPsValidator still blocks external url(...) in inline styles');
 
 t_rm_dir($testWorkDir);
 

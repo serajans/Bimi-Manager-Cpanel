@@ -1,4 +1,4 @@
-# BIMI Manager for cPanel & WHM (v1.1.2 — CloudLinux 8.10 / Jupiter)
+# BIMI Manager for cPanel & WHM (v1.2.0 — CloudLinux 8.10 / Jupiter)
 
 Kurumsal BIMI yönetimi için hazırlanmış, **cPanel (Jupiter)** ve **WHM (Root)** çift arayüzlü eklenti paketidir.
 
@@ -17,11 +17,11 @@ Kurumsal BIMI yönetimi için hazırlanmış, **cPanel (Jupiter)** ve **WHM (Roo
 
 ## Kurulum (CloudLinux 8.10 / WHM-cPanel Sunucuda Root Olarak)
 
-1. `bimi-manager-cpanel-v1.1.2.zip` ve `bimi-manager-cpanel-v1.1.2.zip.sha256` dosyalarını sunucuya indirin.
+1. `bimi-manager-cpanel-v1.2.0.zip` ve `bimi-manager-cpanel-v1.2.0.zip.sha256` dosyalarını sunucuya indirin.
 2. SHA-256 bütünlüğünü doğrulayın ve açıp `install.sh` betiğini çalıştırın:
    ```bash
-   sha256sum -c bimi-manager-cpanel-v1.1.2.zip.sha256
-   unzip -o bimi-manager-cpanel-v1.1.2.zip -d /root/
+   sha256sum -c bimi-manager-cpanel-v1.2.0.zip.sha256
+   unzip -o bimi-manager-cpanel-v1.2.0.zip -d /root/
    cd /root/bimi-manager-cpanel
    bash install.sh
    ```

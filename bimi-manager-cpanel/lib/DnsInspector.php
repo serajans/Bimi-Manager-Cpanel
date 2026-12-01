@@ -101,7 +101,7 @@ class DnsInspector
         }
         if (is_array($localZone) && !empty($localZone['zone'])) {
             $z = strtolower(rtrim((string)$localZone['zone'], '.'));
-            if (strlen($z) >= strlen($heuristicOrg) && substr($domain, -strlen($z)) === $z) {
+            if ($z === $heuristicOrg) {
                 return $z;
             }
         }

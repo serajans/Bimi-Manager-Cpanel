@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-define('BIMI_MANAGER_VERSION', '1.1.2');
+define('BIMI_MANAGER_VERSION', '1.2.0');
 
 require_once __DIR__ . '/i18n.php';
 require_once __DIR__ . '/SettingsStore.php';
@@ -95,16 +95,23 @@ function bimi_valid_https_url(string $url): bool
     return filter_var($url, FILTER_VALIDATE_URL) !== false;
 }
 
-function bimi_sanitize_rel_dir(string $dir): string
+function bimi_sanitize_rel_dir(string $dir): ?string
 {
-    $dir = str_replace('\\', '/', trim($dir));
-    $parts = array_filter(explode('/', $dir), static function ($seg) {
-        return $seg !== '' && $seg !== '.' && $seg !== '..';
-    });
+    $dir = trim(str_replace('\\', '/', $dir));
+    if ($dir === '') {
+        return '';
+    }
+    $dir = trim($dir, '/');
+    if ($dir === '') {
+        return '';
+    }
     $clean = [];
-    foreach ($parts as $seg) {
+    foreach (explode('/', $dir) as $seg) {
+        if ($seg === '' || $seg === '.' || $seg === '..') {
+            return null;
+        }
         if (!preg_match('/^[A-Za-z0-9._-]+$/', $seg)) {
-            return '';
+            return null;
         }
         $clean[] = $seg;
     }
@@ -534,6 +541,14 @@ function bimi_save_docroot_svg(
     }
 
     $cleanDir = bimi_sanitize_rel_dir($relativeDir);
+    if ($cleanDir === null) {
+        return [
+            'ok' => false,
+            'path' => '',
+            'url' => '',
+            'message' => 'Invalid target directory path (traversal segments and unsafe characters are not allowed).',
+        ];
+    }
     $cleanFile = bimi_sanitize_filename($filename);
 
     $currentPath = $docroot;

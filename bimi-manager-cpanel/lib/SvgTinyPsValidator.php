@@ -178,10 +178,13 @@ class SvgTinyPsValidator
             $errors[] = $lang === 'en'
                 ? 'A non-empty <title> element directly inside <svg> is required.'
                 : '<svg> içinde doğrudan boş olmayan bir <title> etiketi bulunmalıdır.';
-        } elseif (strlen($titleText) > 65) {
-            $warnings[] = $lang === 'en'
-                ? '<title> exceeds recommended 65 characters (' . strlen($titleText) . ').'
-                : '<title> metni önerilen 65 karakterden uzun (' . strlen($titleText) . ').';
+        } else {
+            $titleLen = self::utf8Len($titleText);
+            if ($titleLen > 65) {
+                $warnings[] = $lang === 'en'
+                    ? '<title> exceeds recommended 65 characters (' . $titleLen . ').'
+                    : '<title> metni önerilen 65 karakterden uzun (' . $titleLen . ').';
+            }
         }
 
         // Recursive element and attribute inspection
@@ -327,7 +330,8 @@ class SvgTinyPsValidator
             }
         }
         if (!$hasTitle) {
-            $safeTitle = substr(preg_replace('/[\r\n]+/', ' ', trim($defaultTitle)) ?: 'Brand Logo', 0, 64);
+            $cleanTitle = preg_replace('/[\r\n]+/', ' ', trim($defaultTitle)) ?: 'Brand Logo';
+            $safeTitle = self::utf8Substr($cleanTitle, 0, 64);
             $titleEl = $dom->createElementNS('http://www.w3.org/2000/svg', 'title', $safeTitle);
             if ($root->firstChild !== null) {
                 $root->insertBefore($titleEl, $root->firstChild);
@@ -387,7 +391,7 @@ class SvgTinyPsValidator
                 [$prop, $val] = explode(':', $decl, 2);
                 $prop = strtolower(trim($prop));
                 $val = trim($val);
-                if (in_array($prop, self::SAFE_STYLE_PROPS, true) && stripos($val, 'url(') === false) {
+                if (in_array($prop, self::SAFE_STYLE_PROPS, true) && self::isSafeStyleValue($val)) {
                     if (!$node->hasAttribute($prop)) {
                         $node->setAttribute($prop, $val);
                     }
@@ -416,6 +420,50 @@ class SvgTinyPsValidator
                 $changes[] = 'stripped editor attributes';
             }
         }
+    }
+
+    private static function isSafeStyleValue(string $val): bool
+    {
+        if (stripos($val, 'javascript:') !== false || stripos($val, 'expression(') !== false) {
+            return false;
+        }
+        if (stripos($val, 'url') === false) {
+            return true;
+        }
+        if (!preg_match_all('/url\s*\(([^)]*)\)/i', $val, $matches, PREG_SET_ORDER)) {
+            return false;
+        }
+        $remainder = preg_replace('/url\s*\([^)]*\)/i', '', $val);
+        if (!is_string($remainder) || preg_match('/url\s*\(/i', $remainder)) {
+            return false;
+        }
+        foreach ($matches as $m) {
+            $inner = trim($m[1], " \t\n\r\"'");
+            if ($inner === '' || $inner[0] !== '#' || !preg_match('/^#[A-Za-z_][A-Za-z0-9_.:-]*$/', $inner)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static function utf8Len(string $text): int
+    {
+        if (function_exists('mb_strlen')) {
+            return mb_strlen($text, 'UTF-8');
+        }
+        $count = @preg_match_all('/./us', $text, $m);
+        return is_int($count) ? $count : strlen($text);
+    }
+
+    private static function utf8Substr(string $text, int $start, int $length): string
+    {
+        if (function_exists('mb_substr')) {
+            return mb_substr($text, $start, $length, 'UTF-8');
+        }
+        if (@preg_match_all('/./us', $text, $m) !== false && !empty($m[0])) {
+            return implode('', array_slice($m[0], $start, $length));
+        }
+        return substr($text, $start, $length);
     }
 
     private static function parsePxNumber(string $val): ?float

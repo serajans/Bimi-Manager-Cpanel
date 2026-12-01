@@ -72,12 +72,6 @@ class UiRenderer
                     $state['vmcUrlInput'] = (string)$activeBimi['a'];
                 }
             }
-            if ($state['previewSvgDataUri'] === '' && bimi_valid_https_url($state['logoUrlInput'])) {
-                $fetched = bimi_http_get($state['logoUrlInput'], 65536, 5);
-                if ($fetched['ok'] && stripos($fetched['body'], '<svg') !== false) {
-                    $state['previewSvgDataUri'] = 'data:image/svg+xml;base64,' . base64_encode($fetched['body']);
-                }
-            }
         }
 
         $selectedMeta = $domainMap[$selectedDomain] ?? null;
@@ -150,12 +144,7 @@ class UiRenderer
     {
         $requestedLang = (string)($_POST['lang'] ?? $_GET['lang'] ?? '');
         $cfgAll = $store->load();
-        $lang = BimiI18n::detectLang($requestedLang, (string)($cfgAll['lang'] ?? ''), $adapter->getLocale());
-        if ($requestedLang !== '' && in_array($requestedLang, ['tr', 'en'], true) && $requestedLang !== ($cfgAll['lang'] ?? '')) {
-            $cfgAll['lang'] = $requestedLang;
-            $store->save($cfgAll);
-        }
-        return $lang;
+        return BimiI18n::detectLang($requestedLang, (string)($cfgAll['lang'] ?? ''), $adapter->getLocale());
     }
 
     private static function handlePost(
@@ -173,6 +162,15 @@ class UiRenderer
             return;
         }
 
+        $postedLang = (string)($_POST['lang'] ?? '');
+        if (in_array($postedLang, ['tr', 'en'], true)) {
+            $cfgAll = $store->load();
+            if (($cfgAll['lang'] ?? '') !== $postedLang) {
+                $cfgAll['lang'] = $postedLang;
+                $store->save($cfgAll);
+            }
+        }
+
         $postedDomain = strtolower(trim((string)($_POST['domain'] ?? '')));
         $postedSelector = strtolower(trim((string)($_POST['selector'] ?? 'default')));
         $domainValid = ($postedDomain !== '' && isset($domainMap[$postedDomain]));
@@ -180,12 +178,14 @@ class UiRenderer
 
         if (isset($_POST['action_save_ext_dns'])) {
             $scopeDomain = (!empty($_POST['scope_domain_only']) && $domainValid) ? $postedDomain : '';
-            $targetStore = self::resolveDomainStore($adapter, $store, $domainMap[$postedDomain] ?? null);
+            $targetStore = ($scopeDomain !== '')
+                ? self::resolveDomainStore($adapter, $store, $domainMap[$postedDomain] ?? null)
+                : $store;
             $ok = $targetStore->saveExternalDnsConfig($_POST, $scopeDomain);
             $store->appendAudit($operator, $scopeDomain ?: '*', 'save_external_dns', $ok, (string)($_POST['provider'] ?? 'none'));
             $state['notices'][] = [
                 'type' => $ok ? 'success' : 'error',
-                'text' => $ok ? $i18n->t('settings_saved') : 'Could not save settings file.',
+                'text' => $ok ? $i18n->t('settings_saved') : $i18n->t('ext_save_failed'),
             ];
             if ($domainValid) {
                 $state['selectedDomain'] = $postedDomain;
@@ -313,7 +313,7 @@ class UiRenderer
         }
         $svgReport = SvgTinyPsValidator::validate($http['body'], $lang);
         if ($http['content_type'] !== '' && stripos($http['content_type'], 'image/svg+xml') === false) {
-            $svgReport['warnings'][] = ($lang === 'en' ? 'Unexpected Content-Type header: ' : 'Beklenmeyen Content-Type başlığı: ') . $http['content_type'] . ' (image/svg+xml önerilir)';
+            $svgReport['warnings'][] = ($lang === 'en' ? 'Unexpected Content-Type header: ' : 'Beklenmeyen Content-Type başlığı: ') . $http['content_type'] . ($lang === 'en' ? ' (image/svg+xml recommended)' : ' (image/svg+xml önerilir)');
         }
         $state['svgReport'] = $svgReport;
         if ($svgReport['ok']) {
@@ -538,7 +538,7 @@ class UiRenderer
       <div class="bm-col" style="max-width:130px">
         <select name="per_page" class="bm-select">
           <?php foreach ([25, 50, 100] as $pp): ?>
-            <option value="<?=$pp?>" <?=$overview['per_page']===$pp?'selected':''?>><?=$pp?> / sayfa</option>
+            <option value="<?=$pp?>" <?=$overview['per_page']===$pp?'selected':''?>><?=$pp?> <?=bimi_h($i18n->t('per_page_suffix'))?></option>
           <?php endforeach; ?>
         </select>
       </div>
@@ -580,7 +580,7 @@ class UiRenderer
     </div>
 
     <div class="bm-pager">
-      <div class="bm-hint">Sayfa <?=bimi_h((string)$overview['page'])?> / <?=bimi_h((string)$overview['total_pages'])?></div>
+      <div class="bm-hint"><?=bimi_h($i18n->t('page_label'))?> <?=bimi_h((string)$overview['page'])?> / <?=bimi_h((string)$overview['total_pages'])?></div>
       <div class="bm-row">
         <?php if ($overview['page'] > 1): ?>
           <a class="bm-btn bm-btn-secondary" href="?tab=overview&amp;q=<?=rawurlencode($overview['query'])?>&amp;per_page=<?=$overview['per_page']?>&amp;pubdns=<?=$overview['pub_dns']?1:0?>&amp;page=<?=$overview['page']-1?>&amp;lang=<?=bimi_h($lang)?>"><?=bimi_h($i18n->t('prev_page'))?></a>
@@ -677,7 +677,7 @@ class UiRenderer
           <li><?=bimi_h($reason)?></li>
         <?php endforeach; ?>
       </ul>
-      <div class="bm-hint" style="margin-top:6px">Örnek BIMI uyumlu DMARC kaydı (manuel yayınlanmalıdır): <code>v=DMARC1; p=quarantine; pct=100; rua=mailto:dmarc@<?=bimi_h($selectedDomain)?></code></div>
+      <div class="bm-hint" style="margin-top:6px"><?=bimi_h($i18n->t('dmarc_example_hint'))?>: <code>v=DMARC1; p=quarantine; pct=100; rua=mailto:dmarc@<?=bimi_h($selectedDomain)?></code></div>
     </div>
     <?php endif; ?>
 
@@ -737,14 +737,19 @@ class UiRenderer
       </div>
     <?php endif; ?>
 
-    <?php if ($previewSvgDataUri !== ''): ?>
+    <?php
+      $previewSrc = $previewSvgDataUri !== ''
+        ? $previewSvgDataUri
+        : (bimi_valid_https_url($logoUrlInput) ? $logoUrlInput : '');
+    ?>
+    <?php if ($previewSrc !== ''): ?>
       <div class="bm-preview-box">
         <div>
-          <div class="bm-avatar-sq"><img src="<?=bimi_h($previewSvgDataUri)?>" alt="Square BIMI Preview"></div>
+          <div class="bm-avatar-sq"><img src="<?=bimi_h($previewSrc)?>" alt="Square BIMI Preview" loading="lazy" referrerpolicy="no-referrer"></div>
           <div class="bm-hint" style="text-align:center"><?=bimi_h($i18n->t('svg_preview_square'))?></div>
         </div>
         <div>
-          <div class="bm-avatar-ci"><img src="<?=bimi_h($previewSvgDataUri)?>" alt="Circle BIMI Preview"></div>
+          <div class="bm-avatar-ci"><img src="<?=bimi_h($previewSrc)?>" alt="Circle BIMI Preview" loading="lazy" referrerpolicy="no-referrer"></div>
           <div class="bm-hint" style="text-align:center"><?=bimi_h($i18n->t('svg_preview_circle'))?></div>
         </div>
         <div class="bm-hint"><strong><?=bimi_h($i18n->t('svg_preview_title'))?></strong></div>
@@ -860,7 +865,7 @@ class UiRenderer
       </div>
       <div class="bm-row" style="margin-top:8px">
         <div class="bm-col" style="max-width:300px">
-          <label class="bm-label" for="bm-ext-zoneid">Zone ID (opsiyonel / Cloudflare)</label>
+          <label class="bm-label" for="bm-ext-zoneid"><?=bimi_h($i18n->t('ext_zone_id_label'))?></label>
           <input id="bm-ext-zoneid" name="zone_id" type="text" class="bm-input" value="<?=bimi_h($extCfg['zone_id'] ?? '')?>">
         </div>
       </div>

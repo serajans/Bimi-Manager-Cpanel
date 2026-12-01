@@ -11,6 +11,8 @@ class WhmAdapter implements AdapterInterface
     private $runner;
     /** @var array<int, array{domain:string,user:string,type:string,docroot:string}>|null */
     private ?array $cachedDomains = null;
+    /** @var array<string, string> */
+    private array $accountHomes = [];
     private string $operator;
 
     /**
@@ -54,23 +56,143 @@ class WhmAdapter implements AdapterInterface
             2 => ['pipe', 'w'],
         ];
         $cmd = array_merge([$bin], $cmdArgs);
+        if (DIRECTORY_SEPARATOR !== '/') {
+            $outTmp = tmpfile();
+            $errTmp = tmpfile();
+            if (is_resource($outTmp) && is_resource($errTmp)) {
+                $proc = @proc_open($cmd, [0 => ['pipe', 'r'], 1 => $outTmp, 2 => $errTmp], $pipes);
+                if (!is_resource($proc)) {
+                    fclose($outTmp);
+                    fclose($errTmp);
+                    return ['code' => 1, 'stdout' => '', 'stderr' => 'Failed to execute ' . $bin];
+                }
+                if ($stdin !== null && $stdin !== '') {
+                    @fwrite($pipes[0], $stdin);
+                }
+                fclose($pipes[0]);
+                $code = proc_close($proc);
+                rewind($outTmp);
+                rewind($errTmp);
+                $stdout = stream_get_contents($outTmp);
+                $stderr = stream_get_contents($errTmp);
+                fclose($outTmp);
+                fclose($errTmp);
+                return [
+                    'code' => (int)$code,
+                    'stdout' => is_string($stdout) ? $stdout : '',
+                    'stderr' => is_string($stderr) ? $stderr : '',
+                ];
+            }
+            if (is_resource($outTmp)) {
+                fclose($outTmp);
+            }
+            if (is_resource($errTmp)) {
+                fclose($errTmp);
+            }
+        }
+
         $proc = @proc_open($cmd, $descriptors, $pipes);
         if (!is_resource($proc)) {
             return ['code' => 1, 'stdout' => '', 'stderr' => 'Failed to execute ' . $bin];
         }
-        if ($stdin !== null) {
-            fwrite($pipes[0], $stdin);
+
+        stream_set_blocking($pipes[0], false);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        $stdinOffset = 0;
+        $stdinLen = ($stdin !== null) ? strlen($stdin) : 0;
+        if ($stdinLen === 0) {
+            fclose($pipes[0]);
+            $pipes[0] = null;
         }
-        fclose($pipes[0]);
-        $stdout = stream_get_contents($pipes[1]);
-        $stderr = stream_get_contents($pipes[2]);
-        fclose($pipes[1]);
-        fclose($pipes[2]);
+
+        $stdout = '';
+        $stderr = '';
+        while (is_resource($pipes[0]) || is_resource($pipes[1]) || is_resource($pipes[2])) {
+            $read = [];
+            $write = [];
+            $except = [];
+            if (is_resource($pipes[1])) {
+                $read[] = $pipes[1];
+            }
+            if (is_resource($pipes[2])) {
+                $read[] = $pipes[2];
+            }
+            if (is_resource($pipes[0])) {
+                $write[] = $pipes[0];
+            }
+            if (empty($read) && empty($write)) {
+                break;
+            }
+
+            $selected = @stream_select($read, $write, $except, 1);
+            if ($selected === false) {
+                $read = [];
+                if (is_resource($pipes[1])) {
+                    $read[] = $pipes[1];
+                }
+                if (is_resource($pipes[2])) {
+                    $read[] = $pipes[2];
+                }
+                $write = is_resource($pipes[0]) ? [$pipes[0]] : [];
+            }
+
+            $progressed = false;
+            foreach ($write as $wStream) {
+                $written = @fwrite($wStream, substr((string)$stdin, $stdinOffset));
+                if ($written === false) {
+                    fclose($wStream);
+                    $pipes[0] = null;
+                    $progressed = true;
+                } elseif ($written > 0) {
+                    $stdinOffset += $written;
+                    $progressed = true;
+                    if ($stdinOffset >= $stdinLen) {
+                        fclose($wStream);
+                        $pipes[0] = null;
+                    }
+                } else {
+                    $status = proc_get_status($proc);
+                    if (is_array($status) && empty($status['running'])) {
+                        fclose($wStream);
+                        $pipes[0] = null;
+                        $progressed = true;
+                    }
+                }
+            }
+
+            foreach ($read as $rStream) {
+                $chunk = @fread($rStream, 8192);
+                if (is_string($chunk) && $chunk !== '') {
+                    $progressed = true;
+                    if ($rStream === $pipes[1]) {
+                        $stdout .= $chunk;
+                    } else {
+                        $stderr .= $chunk;
+                    }
+                }
+                if ($chunk === false || @feof($rStream)) {
+                    fclose($rStream);
+                    if ($rStream === $pipes[1]) {
+                        $pipes[1] = null;
+                    } else {
+                        $pipes[2] = null;
+                    }
+                    $progressed = true;
+                }
+            }
+
+            if ($selected === false && !$progressed) {
+                usleep(5000);
+            }
+        }
+
         $code = proc_close($proc);
         return [
             'code' => (int)$code,
-            'stdout' => is_string($stdout) ? $stdout : '',
-            'stderr' => is_string($stderr) ? $stderr : '',
+            'stdout' => $stdout,
+            'stderr' => $stderr,
         ];
     }
 
@@ -437,16 +559,20 @@ class WhmAdapter implements AdapterInterface
         if (!self::isValidCpanelUser($user)) {
             return null;
         }
-        $res = $this->callWhmApi('accountsummary', ['user' => $user]);
-        $home = '';
-        if ($res['ok'] && isset($res['data']['acct'][0]['homedir'])) {
-            $home = (string)$res['data']['acct'][0]['homedir'];
+        if (!isset($this->accountHomes[$user])) {
+            $res = $this->callWhmApi('accountsummary', ['user' => $user]);
+            $home = '';
+            if ($res['ok'] && isset($res['data']['acct'][0]['homedir'])) {
+                $home = (string)$res['data']['acct'][0]['homedir'];
+            }
+            if ($home === '') {
+                $home = '/home/' . $user;
+            }
+            $this->accountHomes[$user] = $home;
         }
-        if ($home === '') {
-            $home = '/home/' . $user;
-        }
+        $home = $this->accountHomes[$user];
         if (is_dir($home) && !is_link($home)) {
-            return SettingsStore::forCpanelUser($home);
+            return SettingsStore::forCpanelUser($home, $user);
         }
         return null;
     }

@@ -61,7 +61,19 @@ rm -f -- "${CPANEL_BASE}/icons/bimi_manager.svg" "${CPANEL_BASE}/icons/bimi_mana
 echo "==> [5/5] Paket deposu temizleniyor..."
 rm -rf -- "${PKG_DIR}" "${STORE_DIR}/bimi_manager.tar.gz"
 if [[ "${PURGE_CONFIG}" -eq 1 ]]; then
-  rm -f -- "${STORE_DIR}/config.json" "${STORE_DIR}/.csrf_secret" "${STORE_DIR}/.enc_key" "${STORE_DIR}/audit.log" "${STORE_DIR}/audit.log.1"
+  rm -f -- "${STORE_DIR}/config.json" "${STORE_DIR}/.csrf_secret" "${STORE_DIR}/.enc_key" "${STORE_DIR}/audit.log" "${STORE_DIR}/audit.log.1" "${STORE_DIR}/vmc-roots.pem"
+  if [[ -f /etc/trueuserdomains ]]; then
+    while IFS= read -r acct_user; do
+      [[ "${acct_user}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || continue
+      home_dir="$(getent passwd "${acct_user}" 2>/dev/null | cut -d: -f6 || true)"
+      if [[ -n "${home_dir}" && "${home_dir}" != "/" && ! -L "${home_dir}" && -d "${home_dir}" ]]; then
+        user_store="${home_dir%/}/.bimi_manager"
+        if [[ ! -L "${user_store}" && -d "${user_store}" ]]; then
+          rm -rf -- "${user_store}"
+        fi
+      fi
+    done < <(cut -d: -f2 /etc/trueuserdomains | tr -d ' \t\r' | sort -u)
+  fi
 fi
 rmdir "${STORE_DIR}" 2>/dev/null || true
 
@@ -69,5 +81,5 @@ echo
 echo "BIMI Manager cPanel ve WHM arayuzlerinden tamamen kaldirildi."
 echo "Not: Alan adlarina ait DNS BIMI TXT kayitlari ve yuklenen SVG logo dosyalari bilerek korunur."
 if [[ "${PURGE_CONFIG}" -eq 0 ]]; then
-  echo "Ipucu: WHM API yapilandirma/anahtar dosyalarini da silmek isterseniz '--purge-config' ile calistirin."
+  echo "Ipucu: WHM ve cPanel hesaplarindaki yapilandirma/anahtar dosyalarini da silmek isterseniz '--purge-config' ile calistirin."
 fi

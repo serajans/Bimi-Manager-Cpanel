@@ -35,9 +35,13 @@ fi
 echo "==> [1/6] Kalici paket deposu hazirlaniyor (${STORE_DIR})..."
 mkdir -p "${STORE_DIR}"
 chmod 0700 "${STORE_DIR}"
-rm -rf -- "${PKG_DIR}"
-mkdir -p "${PKG_DIR}"
-cp -a "${SRC_DIR}/." "${PKG_DIR}/"
+SRC_REAL="$(readlink -f "${SRC_DIR}" 2>/dev/null || printf '%s' "${SRC_DIR}")"
+PKG_REAL="$(readlink -f "${PKG_DIR}" 2>/dev/null || printf '%s' "${PKG_DIR}")"
+if [[ "${SRC_REAL}" != "${PKG_REAL}" ]]; then
+  rm -rf -- "${PKG_DIR}"
+  mkdir -p "${PKG_DIR}"
+  cp -a "${SRC_DIR}/." "${PKG_DIR}/"
+fi
 chown -R root:root "${STORE_DIR}"
 chmod +x "${PKG_DIR}/install.sh" "${PKG_DIR}/uninstall.sh" "${PKG_DIR}/hooks/postupcp.sh"
 
