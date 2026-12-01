@@ -7,6 +7,9 @@ class CpanelAdapter implements AdapterInterface
     private $cpanel;
     private string $user = '';
     private string $locale = '';
+    private string $homeDir = '';
+    /** @var array<int, array{domain:string,user:string,type:string,docroot:string}>|null */
+    private ?array $cachedDomains = null;
 
     /** @param object $cpanelInstance Instance of CPANEL LiveAPI */
     public function __construct($cpanelInstance)
@@ -37,6 +40,7 @@ class CpanelAdapter implements AdapterInterface
             $d = $res['data'];
             $this->user = (string)($d['user'] ?? '');
             $this->locale = (string)($d['locale'] ?? '');
+            $this->homeDir = (string)($d['home'] ?? '');
         }
         if ($this->user === '' && !empty($_SERVER['REMOTE_USER'])) {
             $this->user = (string)$_SERVER['REMOTE_USER'];
@@ -45,11 +49,7 @@ class CpanelAdapter implements AdapterInterface
 
     public function getHomeDir(): string
     {
-        $res = $this->callUapi('Variables', 'get_user_information');
-        if ($res['ok'] && is_array($res['data']) && !empty($res['data']['home'])) {
-            return (string)$res['data']['home'];
-        }
-        return '';
+        return $this->homeDir;
     }
 
     private function normalizeRaw($raw): array
@@ -100,7 +100,7 @@ class CpanelAdapter implements AdapterInterface
         if (!is_array($root)) {
             return ['ok' => false, 'data' => [], 'errors' => ['Invalid LiveAPI API2 response'], 'raw' => $raw];
         }
-        $eventResult = (int)($root['event']['result'] ?? 1);
+        $eventResult = (int)($root['event']['result'] ?? 0);
         $data = $root['data'] ?? [];
         $errors = [];
         if (!empty($root['error'])) {
@@ -112,6 +112,9 @@ class CpanelAdapter implements AdapterInterface
 
     public function listDomains(): array
     {
+        if ($this->cachedDomains !== null) {
+            return $this->cachedDomains;
+        }
         $items = [];
         $byDomain = [];
 
@@ -167,6 +170,7 @@ class CpanelAdapter implements AdapterInterface
         usort($items, static function (array $a, array $b): int {
             return strcmp($a['domain'], $b['domain']);
         });
+        $this->cachedDomains = $items;
         return $items;
     }
 
@@ -259,7 +263,7 @@ class CpanelAdapter implements AdapterInterface
         $zone = $parsed['zone'];
         $relDname = DnsZoneHelper::relativeBimiDname($selector, $parsed['subprefix']);
         $targetFqdn = $selector . '._bimi.' . $domain;
-        DnsZoneHelper::assertBimiWriteAllowed($relDname, 'TXT');
+        DnsZoneHelper::assertBimiWriteAllowed($targetFqdn, 'TXT');
 
         $matchingIndices = [];
         foreach ($parsed['records'] as $rec) {
@@ -367,60 +371,29 @@ class CpanelAdapter implements AdapterInterface
             return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Domain document root could not be resolved.'];
         }
 
-        $docroot = rtrim(str_replace('\\', '/', $info['docroot']), '/');
-        $cleanDir = bimi_sanitize_rel_dir($relativeDir);
-        $cleanFile = bimi_sanitize_filename($filename);
-
-        $currentPath = $docroot;
-        if ($cleanDir !== '') {
-            foreach (explode('/', $cleanDir) as $segment) {
-                $nextPath = $currentPath . '/' . $segment;
-                if (!is_dir($nextPath)) {
-                    $mk = $this->callApi2('Fileman', 'mkdir', [
-                        'path' => $currentPath,
-                        'name' => $segment,
-                        'permissions' => '0755',
-                    ]);
-                    if (!$mk['ok'] && !is_dir($nextPath)) {
-                        return [
-                            'ok' => false,
-                            'path' => '',
-                            'url' => '',
-                            'message' => 'Could not create directory ' . $nextPath . ': ' . implode('; ', $mk['errors']),
-                        ];
-                    }
-                }
-                $currentPath = $nextPath;
+        return bimi_save_docroot_svg(
+            $info['domain'],
+            $info['docroot'],
+            $relativeDir,
+            $filename,
+            $svgContent,
+            function (string $parentDir, string $segment): array {
+                return $this->callApi2('Fileman', 'mkdir', [
+                    'path' => $parentDir,
+                    'name' => $segment,
+                    'permissions' => '0755',
+                ]);
+            },
+            function (string $dir, string $file, string $content): array {
+                return $this->callUapi('Fileman', 'save_file_content', [
+                    'dir' => $dir,
+                    'file' => $file,
+                    'content' => $content,
+                    'from_charset' => 'UTF-8',
+                    'to_charset' => 'UTF-8',
+                    'fallback' => 1,
+                ]);
             }
-        }
-
-        $saveRes = $this->callUapi('Fileman', 'save_file_content', [
-            'dir' => $currentPath,
-            'file' => $cleanFile,
-            'content' => $svgContent,
-            'from_charset' => 'UTF-8',
-            'to_charset' => 'UTF-8',
-            'fallback' => 1,
-        ]);
-
-        if (!$saveRes['ok']) {
-            return [
-                'ok' => false,
-                'path' => '',
-                'url' => '',
-                'message' => 'Failed to save SVG via Fileman: ' . implode('; ', $saveRes['errors']),
-            ];
-        }
-
-        $relUrlPath = ($cleanDir !== '' ? '/' . $cleanDir : '') . '/' . $cleanFile;
-        $fullPath = $currentPath . '/' . $cleanFile;
-        $publicUrl = 'https://' . $info['domain'] . $relUrlPath;
-
-        return [
-            'ok' => true,
-            'path' => $fullPath,
-            'url' => $publicUrl,
-            'message' => 'SVG logo saved inside account space.',
-        ];
+        );
     }
 }

@@ -81,6 +81,9 @@ class WhmAdapter implements AdapterInterface
      */
     public function callWhmApi(string $func, array $params = [], bool $useJsonStdin = false): array
     {
+        if (!preg_match('/^[a-z0-9_]+$/i', $func)) {
+            return ['ok' => false, 'data' => [], 'reason' => 'Invalid WHM API function name'];
+        }
         $args = ['--output=json'];
         $stdin = null;
         if ($useJsonStdin) {
@@ -90,12 +93,16 @@ class WhmAdapter implements AdapterInterface
         } else {
             $args[] = $func;
             foreach ($params as $k => $v) {
+                $keyStr = (string)$k;
+                if (!preg_match('/^[a-z0-9_.-]+$/i', $keyStr)) {
+                    return ['ok' => false, 'data' => [], 'reason' => 'Invalid WHM API parameter key'];
+                }
                 if (is_array($v)) {
                     foreach ($v as $item) {
-                        $args[] = $k . '=' . (string)$item;
+                        $args[] = $keyStr . '=' . (string)$item;
                     }
                 } else {
-                    $args[] = $k . '=' . (string)$v;
+                    $args[] = $keyStr . '=' . (string)$v;
                 }
             }
         }
@@ -112,6 +119,11 @@ class WhmAdapter implements AdapterInterface
         return ['ok' => $ok, 'data' => $data, 'reason' => $reason];
     }
 
+    private static function isValidCpanelUser(string $user): bool
+    {
+        return (bool)preg_match('/^[a-z0-9][a-z0-9_-]{0,31}$/', $user);
+    }
+
     /**
      * Runs a cPanel UAPI call for a specific account via CLI (`uapi --user=<user> --input=json --output=json`).
      *
@@ -119,6 +131,9 @@ class WhmAdapter implements AdapterInterface
      */
     private function callUserUapi(string $user, string $module, string $func, array $params = []): array
     {
+        if (!self::isValidCpanelUser($user)) {
+            return ['ok' => false, 'data' => [], 'errors' => ['Invalid cPanel username']];
+        }
         $args = ['--input=json', '--output=json', '--user=' . $user, $module, $func];
         $stdin = (string)json_encode($params);
         $res = $this->execBin(self::UAPI, $args, $stdin);
@@ -144,6 +159,9 @@ class WhmAdapter implements AdapterInterface
      */
     private function callUserApi2(string $user, string $module, string $func, array $params = []): array
     {
+        if (!self::isValidCpanelUser($user)) {
+            return ['ok' => false, 'data' => [], 'errors' => ['Invalid cPanel username']];
+        }
         $args = ['--output=json', '--user=' . $user, $module, $func];
         foreach ($params as $k => $v) {
             $args[] = $k . '=' . (string)$v;
@@ -154,7 +172,7 @@ class WhmAdapter implements AdapterInterface
         if (!is_array($root)) {
             return ['ok' => false, 'data' => [], 'errors' => [$res['stderr'] !== '' ? $res['stderr'] : 'Invalid cpapi2 output']];
         }
-        $ok = (int)($root['event']['result'] ?? 1) === 1 && empty($root['error']);
+        $ok = (int)($root['event']['result'] ?? 0) === 1 && empty($root['error']);
         $errors = !empty($root['error']) ? [(string)$root['error']] : [];
         return ['ok' => $ok, 'data' => $root['data'] ?? [], 'errors' => $errors];
     }
@@ -192,11 +210,12 @@ class WhmAdapter implements AdapterInterface
                     $dom = strtolower(trim((string)($acct['domain'] ?? '')));
                     $user = (string)($acct['user'] ?? '');
                     if ($dom !== '' && bimi_valid_domain($dom)) {
+                        $homedir = rtrim((string)($acct['homedir'] ?? ''), '/');
                         $byDomain[$dom] = [
                             'domain' => $dom,
                             'user' => $user,
                             'type' => 'main',
-                            'docroot' => $user !== '' ? ('/home/' . $user . '/public_html') : '',
+                            'docroot' => $homedir !== '' ? ($homedir . '/public_html') : '',
                         ];
                     }
                 }
@@ -270,7 +289,7 @@ class WhmAdapter implements AdapterInterface
         $zone = $parsed['zone'];
         $relDname = DnsZoneHelper::relativeBimiDname($selector, $parsed['subprefix']);
         $targetFqdn = $selector . '._bimi.' . $domain;
-        DnsZoneHelper::assertBimiWriteAllowed($relDname, 'TXT');
+        DnsZoneHelper::assertBimiWriteAllowed($targetFqdn, 'TXT');
 
         $matchingIndices = [];
         foreach ($parsed['records'] as $rec) {
@@ -311,18 +330,19 @@ class WhmAdapter implements AdapterInterface
             $action = 'created';
         }
 
-        $res = $this->callWhmApi('mass_edit_dns_zone', $payload, true);
+        // Primary: official whmapi1 CLI key=value args passed safely via proc_open array (no shell)
+        $res = $this->callWhmApi('mass_edit_dns_zone', $payload, false);
         if ($res['ok']) {
             return ['ok' => true, 'action' => $action, 'message' => 'WHM DNS zone updated (' . $targetFqdn . ').'];
         }
 
-        // Fallback via CLI arguments if --input=json failed on older WHM versions
-        $cliRes = $this->callWhmApi('mass_edit_dns_zone', $payload, false);
-        if ($cliRes['ok']) {
+        // Fallback via --input=json stdin
+        $jsonRes = $this->callWhmApi('mass_edit_dns_zone', $payload, true);
+        if ($jsonRes['ok']) {
             return ['ok' => true, 'action' => $action, 'message' => 'WHM DNS zone updated (' . $targetFqdn . ').'];
         }
 
-        return ['ok' => false, 'action' => 'error', 'message' => 'WHM DNS update failed: ' . ($res['reason'] ?: $cliRes['reason'])];
+        return ['ok' => false, 'action' => 'error', 'message' => 'WHM DNS update failed: ' . ($res['reason'] ?: $jsonRes['reason'])];
     }
 
     public function deleteBimiTxtRecord(string $domain, string $selector): array
@@ -356,9 +376,9 @@ class WhmAdapter implements AdapterInterface
         if ($parsed['serial'] !== '') {
             $payload['serial'] = $parsed['serial'];
         }
-        $res = $this->callWhmApi('mass_edit_dns_zone', $payload, true);
+        $res = $this->callWhmApi('mass_edit_dns_zone', $payload, false);
         if (!$res['ok']) {
-            $res = $this->callWhmApi('mass_edit_dns_zone', $payload, false);
+            $res = $this->callWhmApi('mass_edit_dns_zone', $payload, true);
         }
         if ($res['ok']) {
             return ['ok' => true, 'message' => 'Deleted BIMI TXT record (' . $targetFqdn . ').'];
@@ -374,59 +394,39 @@ class WhmAdapter implements AdapterInterface
         }
 
         $user = $info['user'];
-        $docroot = rtrim(str_replace('\\', '/', $info['docroot']), '/');
-        $cleanDir = bimi_sanitize_rel_dir($relativeDir);
-        $cleanFile = bimi_sanitize_filename($filename);
+        if (!self::isValidCpanelUser($user)) {
+            return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Invalid cPanel account owner.'];
+        }
 
-        // Execute file operations under the cPanel user's UID via cPanel APIs to prevent root symlink attacks.
-        $currentPath = $docroot;
-        if ($cleanDir !== '') {
-            foreach (explode('/', $cleanDir) as $segment) {
-                $nextPath = $currentPath . '/' . $segment;
-                if (!is_dir($nextPath)) {
-                    $mk = $this->callUserApi2($user, 'Fileman', 'mkdir', [
-                        'path' => $currentPath,
-                        'name' => $segment,
-                        'permissions' => '0755',
-                    ]);
-                    if (!$mk['ok'] && !is_dir($nextPath)) {
-                        return [
-                            'ok' => false,
-                            'path' => '',
-                            'url' => '',
-                            'message' => 'Failed to create directory as user ' . $user . ': ' . implode('; ', $mk['errors']),
-                        ];
-                    }
-                }
-                $currentPath = $nextPath;
+        $res = bimi_save_docroot_svg(
+            $info['domain'],
+            $info['docroot'],
+            $relativeDir,
+            $filename,
+            $svgContent,
+            function (string $parentDir, string $segment) use ($user): array {
+                return $this->callUserApi2($user, 'Fileman', 'mkdir', [
+                    'path' => $parentDir,
+                    'name' => $segment,
+                    'permissions' => '0755',
+                ]);
+            },
+            function (string $dir, string $file, string $content) use ($user): array {
+                return $this->callUserUapi($user, 'Fileman', 'save_file_content', [
+                    'dir' => $dir,
+                    'file' => $file,
+                    'content' => $content,
+                    'from_charset' => 'UTF-8',
+                    'to_charset' => 'UTF-8',
+                    'fallback' => 1,
+                ]);
             }
+        );
+
+        if ($res['ok']) {
+            $res['message'] = 'SVG logo saved inside account ' . $user . '.';
         }
-
-        $save = $this->callUserUapi($user, 'Fileman', 'save_file_content', [
-            'dir' => $currentPath,
-            'file' => $cleanFile,
-            'content' => $svgContent,
-            'from_charset' => 'UTF-8',
-            'to_charset' => 'UTF-8',
-            'fallback' => 1,
-        ]);
-
-        if (!$save['ok']) {
-            return [
-                'ok' => false,
-                'path' => '',
-                'url' => '',
-                'message' => 'Failed to save SVG via user Fileman: ' . implode('; ', $save['errors']),
-            ];
-        }
-
-        $relUrlPath = ($cleanDir !== '' ? '/' . $cleanDir : '') . '/' . $cleanFile;
-        return [
-            'ok' => true,
-            'path' => $currentPath . '/' . $cleanFile,
-            'url' => 'https://' . $info['domain'] . $relUrlPath,
-            'message' => 'SVG logo saved inside account ' . $user . '.',
-        ];
+        return $res;
     }
 
     /**
@@ -434,7 +434,7 @@ class WhmAdapter implements AdapterInterface
      */
     public function getAccountSettingsStore(string $user): ?SettingsStore
     {
-        if (!preg_match('/^[a-z0-9_-]{1,32}$/', $user)) {
+        if (!self::isValidCpanelUser($user)) {
             return null;
         }
         $res = $this->callWhmApi('accountsummary', ['user' => $user]);

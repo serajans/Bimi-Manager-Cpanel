@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-define('BIMI_MANAGER_VERSION', '1.1.0');
+define('BIMI_MANAGER_VERSION', '1.1.1');
 
 require_once __DIR__ . '/i18n.php';
 require_once __DIR__ . '/SettingsStore.php';
@@ -181,22 +181,32 @@ function bimi_is_blocked_ip(string $ip): bool
         return false;
     }
 
-    // IPv6 checks
+    // IPv6 checks (binary byte-level inspection handles all compressed notations)
     if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
         return true;
     }
     $firstByte = ord($packed[0]);
-    // ULA fc00::/7 (0xfc, 0xfd), link-local fe80::/10, multicast ff00::/8
+    $secondByte = ord($packed[1]);
+    // ULA fc00::/7, multicast ff00::/8, link-local fe80::/10, site-local fec0::/10
     if (($firstByte & 0xFE) === 0xFC || $firstByte === 0xFF) {
         return true;
     }
-    if ($firstByte === 0xFE && (ord($packed[1]) & 0xC0) === 0x80) {
+    if ($firstByte === 0xFE && (($secondByte & 0xC0) === 0x80 || ($secondByte & 0xC0) === 0xC0)) {
         return true;
     }
-    // 6to4 / Teredo / discard / doc ranges
-    $lower = strtolower($ip);
-    if (bimi_starts_with($lower, '2001:db8:') || bimi_starts_with($lower, '100::')) {
+    // Teredo (2001::/32), 6to4 (2002::/16), Documentation (2001:db8::/32), Discard (0100::/64)
+    $prefix4 = substr($packed, 0, 4);
+    if (substr($packed, 0, 2) === "\x20\x02"
+        || $prefix4 === "\x20\x01\x00\x00"
+        || $prefix4 === "\x20\x01\x0d\xb8"
+        || substr($packed, 0, 8) === "\x01\x00\x00\x00\x00\x00\x00\x00"
+    ) {
         return true;
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4
+    if (substr($packed, 0, 12) === "\x00\x64\xff\x9b" . str_repeat("\x00", 8)) {
+        $embeddedV4 = @inet_ntop(substr($packed, 12, 4));
+        return $embeddedV4 === false || bimi_is_blocked_ip($embeddedV4);
     }
     return false;
 }
@@ -380,6 +390,9 @@ function bimi_curl_single_hop(
         return strpos($ip, ':') !== false ? ('[' . $ip . ']') : $ip;
     }, $pinnedIps);
 
+    $cleanHost = trim($host, '[]');
+    $isLiteralIp = filter_var($cleanHost, FILTER_VALIDATE_IP) !== false;
+
     $opts = [
         CURLOPT_CUSTOMREQUEST => $method,
         CURLOPT_RETURNTRANSFER => false,
@@ -390,7 +403,6 @@ function bimi_curl_single_hop(
         CURLOPT_SSL_VERIFYHOST => 2,
         CURLOPT_HTTPHEADER => $headers,
         CURLOPT_USERAGENT => 'BIMI-Manager-cPanel/' . BIMI_MANAGER_VERSION,
-        CURLOPT_RESOLVE => [$host . ':' . $port . ':' . implode(',', $formattedIps)],
         CURLOPT_HEADERFUNCTION => static function ($chHandle, string $headerLine) use (&$location): int {
             if (stripos($headerLine, 'Location:') === 0) {
                 $location = trim(substr($headerLine, 9));
@@ -407,6 +419,9 @@ function bimi_curl_single_hop(
             return $len;
         },
     ];
+    if (!$isLiteralIp) {
+        $opts[CURLOPT_RESOLVE] = [$cleanHost . ':' . $port . ':' . implode(',', $formattedIps)];
+    }
     if ($body !== null) {
         $opts[CURLOPT_POSTFIELDS] = $body;
     }
@@ -487,4 +502,87 @@ function bimi_verify_csrf(SettingsStore $store, string $context, string $submitt
     }
     $expected = hash_hmac('sha256', $context . '|' . $bucket, $secret);
     return hash_equals($expected, $sig);
+}
+
+/**
+ * Shared symlink-safe docroot SVG writer used by both CpanelAdapter and WhmAdapter.
+ * Prevents symlink traversal in directory segments or target SVG file.
+ *
+ * @return array{ok:bool,path:string,url:string,message:string}
+ */
+function bimi_save_docroot_svg(
+    string $domain,
+    string $docroot,
+    string $relativeDir,
+    string $filename,
+    string $svgContent,
+    callable $mkdirFn,
+    callable $saveFn
+): array {
+    $docroot = rtrim(str_replace('\\', '/', $docroot), '/');
+    if ($docroot === '') {
+        return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Domain document root could not be resolved.'];
+    }
+    clearstatcache(true, $docroot);
+    if (is_link($docroot)) {
+        return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Security check rejected symlinked document root.'];
+    }
+    $localDocrootExists = is_dir($docroot);
+    $realDocroot = $localDocrootExists ? realpath($docroot) : false;
+    if ($localDocrootExists && $realDocroot === false) {
+        return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Document root path could not be resolved safely.'];
+    }
+
+    $cleanDir = bimi_sanitize_rel_dir($relativeDir);
+    $cleanFile = bimi_sanitize_filename($filename);
+
+    $currentPath = $docroot;
+    if ($cleanDir !== '') {
+        foreach (explode('/', $cleanDir) as $segment) {
+            $nextPath = $currentPath . '/' . $segment;
+            clearstatcache(true, $nextPath);
+            if (is_link($nextPath)) {
+                return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Security check rejected symlinked directory: ' . $nextPath];
+            }
+            if (!is_dir($nextPath)) {
+                $mk = $mkdirFn($currentPath, $segment);
+                clearstatcache(true, $nextPath);
+                if (is_link($nextPath)) {
+                    return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Security check rejected symlinked directory after mkdir: ' . $nextPath];
+                }
+                if (empty($mk['ok']) && !is_dir($nextPath)) {
+                    $errs = is_array($mk['errors'] ?? null) ? implode('; ', $mk['errors']) : (string)($mk['message'] ?? 'mkdir failed');
+                    return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Could not create directory ' . $nextPath . ': ' . $errs];
+                }
+            }
+            if ($localDocrootExists && is_dir($nextPath)) {
+                $realNext = realpath($nextPath);
+                $prefix = rtrim((string)$realDocroot, '/\\') . DIRECTORY_SEPARATOR;
+                if ($realNext === false || ($realNext !== $realDocroot && strpos($realNext, $prefix) !== 0)) {
+                    return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Security check blocked path escaping document root.'];
+                }
+            }
+            $currentPath = $nextPath;
+        }
+    }
+
+    $fullPath = $currentPath . '/' . $cleanFile;
+    clearstatcache(true, $fullPath);
+    if (is_link($fullPath)) {
+        return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Security check rejected symlinked target file: ' . $fullPath];
+    }
+
+    $saveRes = $saveFn($currentPath, $cleanFile, $svgContent);
+    if (empty($saveRes['ok'])) {
+        $errs = is_array($saveRes['errors'] ?? null) ? implode('; ', $saveRes['errors']) : (string)($saveRes['message'] ?? 'save failed');
+        return ['ok' => false, 'path' => '', 'url' => '', 'message' => 'Failed to save SVG via Fileman: ' . $errs];
+    }
+
+    $relUrlPath = ($cleanDir !== '' ? '/' . $cleanDir : '') . '/' . $cleanFile;
+    return [
+        'ok' => true,
+        'path' => $fullPath,
+        'url' => 'https://' . $domain . $relUrlPath,
+        'message' => 'SVG logo saved inside account space.',
+    ];
 }

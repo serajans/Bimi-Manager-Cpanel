@@ -62,7 +62,10 @@ t_assert(!bimi_valid_https_url('https://user:pass@example.com/logo.svg'), 'Rejec
 foreach ([
     '127.0.0.1', '10.0.0.1', '172.16.5.4', '192.168.1.1',
     '169.254.169.254', '100.64.0.1', '0.0.0.0', '224.0.0.1',
-    '::1', '::', 'fc00::1', 'fd12:3456::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1'
+    '::1', '::', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'fec0::1',
+    '2001::1', '2002:7f00:1::', '2002:0a00:0001::', '2001:db8::1', '100::1',
+    '64:ff9b::127.0.0.1', '64:ff9b::10.0.0.1',
+    '::ffff:127.0.0.1', '::ffff:10.0.0.1'
 ] as $blockedIp) {
     t_assert(bimi_is_blocked_ip($blockedIp), 'SSRF blocks restricted IP: ' . $blockedIp);
 }
@@ -126,12 +129,15 @@ t_assert($nonTxtBlocked, 'Safety guard blocks non-TXT record type');
 // 4. CpanelAdapter (mocked CPANEL LiveAPI)
 $mockCpanel = new class {
     public bool $hasExistingBimi = false;
+    public int $domainsDataCalls = 0;
+    public bool $api2MissingEvent = false;
     public function uapi(string $module, string $func, array $args = []): array
     {
         if ($module === 'Variables' && $func === 'get_user_information') {
             return ['cpanelresult' => ['result' => ['status' => 1, 'data' => ['user' => 'alice', 'home' => sys_get_temp_dir(), 'locale' => 'tr']]]];
         }
         if ($module === 'DomainInfo' && $func === 'domains_data') {
+            $this->domainsDataCalls++;
             return ['cpanelresult' => ['result' => ['status' => 1, 'data' => [
                 ['domain' => 'alice.com', 'user' => 'alice', 'type' => 'main_domain', 'documentroot' => '/home/alice/public_html'],
                 ['domain' => 'mail.alice.com', 'user' => 'alice', 'type' => 'sub_domain', 'documentroot' => '/home/alice/mail'],
@@ -160,13 +166,17 @@ $mockCpanel = new class {
     }
     public function api2(string $module, string $func, array $args = []): array
     {
+        if ($this->api2MissingEvent) {
+            return ['cpanelresult' => ['data' => []]];
+        }
         return ['cpanelresult' => ['event' => ['result' => 1], 'data' => []]];
     }
 };
 
 $cp = new CpanelAdapter($mockCpanel);
 $cpDomains = $cp->listDomains();
-t_assert(count($cpDomains) === 2 && $cpDomains[0]['domain'] === 'alice.com', 'CpanelAdapter unwraps cpanelresult and lists user domains');
+$cpDomains2 = $cp->listDomains();
+t_assert(count($cpDomains) === 2 && $cpDomains[0]['domain'] === 'alice.com' && $mockCpanel->domainsDataCalls === 1, 'CpanelAdapter unwraps cpanelresult, lists domains, and caches listDomains()');
 $denied = $cp->upsertBimiTxtRecord('bob.org', 'default', 'v=BIMI1; l=https://bob.org/a.svg; a=');
 t_assert(!$denied['ok'], 'CpanelAdapter rejects domain outside user account');
 $createSub = $cp->upsertBimiTxtRecord('mail.alice.com', 'default', 'v=BIMI1; l=https://mail.alice.com/logo.svg; a=');
@@ -176,6 +186,29 @@ $updateSub = $cp->upsertBimiTxtRecord('mail.alice.com', 'default', 'v=BIMI1; l=h
 t_assert($updateSub['ok'] && $updateSub['action'] === 'updated', 'CpanelAdapter updates existing BIMI TXT via mass_edit_zone');
 $saveSvg = $cp->saveLogoFile('alice.com', '../.well-known/bimi', '../evil.svg', '<svg/>');
 t_assert($saveSvg['ok'] && $saveSvg['url'] === 'https://alice.com/.well-known/bimi/evil.svg', 'CpanelAdapter sanitizes traversal in directory and filename');
+
+// Symlink protection test for bimi_save_docroot_svg()
+$symWorkDir = dirname(__DIR__) . '/tests/.tmp_sym_' . uniqid();
+$realDoc = $symWorkDir . '/public_html';
+@mkdir($realDoc . '/.well-known', 0755, true);
+$outsideDir = $symWorkDir . '/outside';
+@mkdir($outsideDir, 0755, true);
+$symlinkCreated = @symlink($outsideDir, $realDoc . '/.well-known/bimi');
+if ($symlinkCreated) {
+    $symBlocked = bimi_save_docroot_svg(
+        'alice.com',
+        $realDoc,
+        '.well-known/bimi',
+        'logo.svg',
+        '<svg/>',
+        static fn (): array => ['ok' => true],
+        static fn (): array => ['ok' => true]
+    );
+    t_assert(!$symBlocked['ok'] && stripos($symBlocked['message'], 'symlink') !== false, 'bimi_save_docroot_svg blocks symlinked subdirectory');
+} else {
+    t_skip('OS symlink creation requires elevated privilege on Windows');
+}
+t_rm_dir($symWorkDir);
 
 // 5. WhmAdapter + >150 Domains Pagination
 $manyDomains = [];
@@ -216,6 +249,30 @@ $whmDel = $whm->deleteBimiTxtRecord('dom1.example', 'default');
 t_assert($whmDel['ok'], 'WhmAdapter deletes BIMI record cleanly');
 $whmSave = $whm->saveLogoFile('dom1.example', '.well-known/bimi', 'brand.svg', '<svg/>');
 t_assert($whmSave['ok'] && $whmSave['url'] === 'https://dom1.example/.well-known/bimi/brand.svg', 'WhmAdapter saves logo via target user uapi Fileman');
+
+// Verify WhmAdapter rejects invalid cPanel username injection and uses CLI args cleanly for mass_edit_dns_zone
+$whmCapturedArgs = [];
+$whmGuard = new WhmAdapter(static function (string $bin, array $args) use (&$whmCapturedArgs): array {
+    $whmCapturedArgs[] = [$bin, $args];
+    $joined = implode(' ', $args);
+    if (strpos($joined, 'get_domain_info') !== false) {
+        return ['code' => 0, 'stderr' => '', 'stdout' => json_encode(['metadata' => ['result' => 1], 'data' => ['domains' => [
+            ['domain' => 'baduser.example', 'user' => '--help', 'domain_type' => 'main', 'docroot' => '/home/bad/public_html'],
+            ['domain' => 'good.example', 'user' => 'gooduser', 'domain_type' => 'main', 'docroot' => '/home/good/public_html'],
+        ]]])];
+    }
+    if (strpos($joined, 'parse_dns_zone') !== false) {
+        return ['code' => 0, 'stderr' => '', 'stdout' => json_encode(['metadata' => ['result' => 1], 'data' => ['payload' => [
+            ['type' => 'record', 'record_type' => 'SOA', 'line_index' => 1, 'dname_b64' => base64_encode('good.example.'), 'data_b64' => [base64_encode('ns1'), base64_encode('admin'), base64_encode('2026120101')]],
+        ]]])];
+    }
+    return ['code' => 0, 'stderr' => '', 'stdout' => json_encode(['metadata' => ['result' => 1], 'data' => []])];
+});
+$badUserSave = $whmGuard->saveLogoFile('baduser.example', '.well-known/bimi', 'logo.svg', '<svg/>');
+t_assert(!$badUserSave['ok'] && stripos($badUserSave['message'], 'Invalid cPanel account') !== false, 'WhmAdapter blocks invalid/option-injection cPanel usernames');
+$whmGuard->upsertBimiTxtRecord('good.example', 'default', 'v=BIMI1; l=https://good.example/logo.svg; a=');
+$lastWhmArgs = $whmCapturedArgs[count($whmCapturedArgs) - 1][1] ?? [];
+t_assert(in_array('mass_edit_dns_zone', $lastWhmArgs, true) && !in_array('--input=json', $lastWhmArgs, true), 'WhmAdapter calls mass_edit_dns_zone with documented CLI key=value args first');
 
 // 6. DnsInspector DMARC (including organizational domain + sp= + multi-part ccTLDs)
 $inspector = new DnsInspector(static function (string $host, int $type): array {

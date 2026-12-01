@@ -1,4 +1,4 @@
-# BIMI Manager for cPanel & WHM (v1.1.0)
+# BIMI Manager for cPanel & WHM (v1.1.1)
 
 CloudLinux 8.10 ve modern cPanel/WHM (Jupiter teması) sunucuları için geliştirilmiş; hem **cPanel hesap kullanıcılarının** hem de **WHM root yöneticisinin** kullanabildiği kurumsal **BIMI (Brand Indicators for Message Identification)** yönetim eklentisi.
 
@@ -41,6 +41,7 @@ CloudLinux 8.10 ve modern cPanel/WHM (Jupiter teması) sunucuları için gelişt
 - **WHM 150 Domain Sınırı Kaldırıldı:** Sunucu genel bakış ekranına arama filtresi, sayfalama (`25/50/100`) ve isteğe bağlı canlı genel DNS sorgu anahtarı eklendi.
 - **Kurulum/Kaldırma Sertleştirmesi:** `sync_features.php` hatasında kurulum sessizce devam etmez; `uninstall.sh` Feature Manager listelerinden `bimi_manager` iznini temizler (`--purge-config` seçeneği ile WHM sır/yapılandırma dosyalarını da kaldırır); ZIP paketleri için `.sha256` doğrulama dosyası üretilir.
 - **Tekrar Çalıştırılabilir Test Paketi ve GitHub Actions CI:** `tests/run.php` ve `.github/workflows/ci.yml` eklendi.
+- **v1.1.1 Ek Sertleştirmeleri:** `WhmAdapter::mass_edit_dns_zone` için resmi `whmapi1` CLI argüman sırası birincil hale getirildi; `CpanelAdapter` ve `WhmAdapter` `saveLogoFile()` için ortak `bimi_save_docroot_svg()` symlink/`realpath` koruması eklendi; `WhmAdapter` kullanıcı adı doğrulaması (`^[a-z0-9][a-z0-9_-]{0,31}$`) ve `listaccts` homedir güvenliği sıkılaştırıldı; `CpanelAdapter` domain/homedir önbellekleme ve API2 fail-closed `event.result` kontrolü eklendi; `bimi_is_blocked_ip` içine `fec0::/10`, Teredo (`2001::/32`), 6to4 (`2002::/16`) ve NAT64 (`64:ff9b::/96`) eklendi; literal IP'lerde `CURLOPT_RESOLVE` atlandı.
 
 ---
 
@@ -67,8 +68,8 @@ flowchart LR
 ├── README.md                              # Ana dokümantasyon ve kurulum rehberi
 ├── .github/workflows/ci.yml               # PHP 8.1/8.2/8.3 lint, bash -n, LF ve test CI akışı
 ├── tests/run.php                          # Tekrar çalıştırılabilir birim ve entegrasyon testleri
-├── bimi-manager-cpanel-v1.1.0.zip         # Doğrudan sunucuya yüklenebilir kurulum ZIP paketi
-├── bimi-manager-cpanel-v1.1.0.zip.sha256  # SHA-256 bütünlük doğrulama dosyası
+├── bimi-manager-cpanel-v1.1.1.zip         # Doğrudan sunucuya yüklenebilir kurulum ZIP paketi
+├── bimi-manager-cpanel-v1.1.1.zip.sha256  # SHA-256 bütünlük doğrulama dosyası
 ├── bimi-manager-cpanel/                   # Ana üretim eklenti paketi (cPanel + WHM)
 │   ├── install.json
 │   ├── install.sh
@@ -92,10 +93,10 @@ flowchart LR
 
 ```bash
 cd /root
-curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.1.0.zip
-curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.1.0.zip.sha256
-sha256sum -c bimi-manager-cpanel-v1.1.0.zip.sha256
-unzip -o bimi-manager-cpanel-v1.1.0.zip
+curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.1.1.zip
+curl -fsSLO https://github.com/serajans/Bimi-Manager-Cpanel/raw/main/bimi-manager-cpanel-v1.1.1.zip.sha256
+sha256sum -c bimi-manager-cpanel-v1.1.1.zip.sha256
+unzip -o bimi-manager-cpanel-v1.1.1.zip
 cd bimi-manager-cpanel
 bash install.sh
 ```
