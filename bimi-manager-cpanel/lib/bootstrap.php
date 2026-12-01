@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-define('BIMI_MANAGER_VERSION', '1.0.0');
+define('BIMI_MANAGER_VERSION', '1.1.0');
 
 require_once __DIR__ . '/i18n.php';
 require_once __DIR__ . '/SettingsStore.php';
@@ -59,7 +59,6 @@ function bimi_valid_domain(string $domain): bool
     if (strpos($domain, '..') !== false) {
         return false;
     }
-    // Supports standard labels and Punycode/IDN labels (e.g., xn--...)
     return (bool)preg_match(
         '/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9]{1,59})$/i',
         $domain
@@ -88,6 +87,9 @@ function bimi_valid_https_url(string $url): bool
     $scheme = strtolower((string)($parts['scheme'] ?? ''));
     $host = (string)($parts['host'] ?? '');
     if ($scheme !== 'https' || $host === '') {
+        return false;
+    }
+    if (!empty($parts['user']) || !empty($parts['pass'])) {
         return false;
     }
     return filter_var($url, FILTER_VALIDATE_URL) !== false;
@@ -122,124 +124,344 @@ function bimi_sanitize_filename(string $name, string $default = 'logo.svg'): str
     return $name;
 }
 
+/**
+ * Blocks loopback, RFC1918 private, CGNAT, link-local, metadata, multicast, ULA, and IPv4-mapped IPv6 addresses.
+ */
 function bimi_is_blocked_ip(string $ip): bool
 {
-    if (!filter_var($ip, FILTER_VALIDATE_IP)) {
+    $ip = trim($ip, '[]');
+    $packed = @inet_pton($ip);
+    if ($packed === false) {
         return true;
     }
-    // Block loopback, link-local (including cloud metadata 169.254.169.254), and unspecified.
-    // Note: Private RFC1918 is allowed only if the server itself sits behind 1:1 NAT,
-    // except 169.254.0.0/16 and 127.0.0.0/8 which are explicitly blocked.
-    if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+
+    // Extract embedded IPv4 if IPv4-mapped IPv6 (::ffff:0:0/96) or IPv4-compatible IPv6 (::0:0/96)
+    if (strlen($packed) === 16) {
+        $prefix = substr($packed, 0, 12);
+        if ($prefix === str_repeat("\x00", 10) . "\xff\xff" || $prefix === str_repeat("\x00", 12)) {
+            $v4 = @inet_ntop(substr($packed, 12, 4));
+            if ($v4 === false) {
+                return true;
+            }
+            $ip = $v4;
+            $packed = @inet_pton($ip);
+            if ($packed === false) {
+                return true;
+            }
+        }
+    }
+
+    if (strlen($packed) === 4) {
+        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+            return true;
+        }
         $long = ip2long($ip);
         if ($long === false) {
             return true;
         }
-        $blockedRanges = [
-            ['0.0.0.0', '0.255.255.255'],
-            ['127.0.0.0', '127.255.255.255'],
-            ['169.254.0.0', '169.254.255.255'],
+        $extraBlocked = [
+            ['0.0.0.0', '0.255.255.255'],       // "This" network
+            ['100.64.0.0', '100.127.255.255'],  // CGNAT (RFC 6598)
+            ['169.254.0.0', '169.254.255.255'], // Link-local & cloud metadata
+            ['192.0.0.0', '192.0.0.255'],       // IETF protocol assignments
+            ['192.0.2.0', '192.0.2.255'],       // TEST-NET-1
+            ['198.18.0.0', '198.19.255.255'],   // Benchmarking
+            ['198.51.100.0', '198.51.100.255'], // TEST-NET-2
+            ['203.0.113.0', '203.0.113.255'],   // TEST-NET-3
+            ['224.0.0.0', '255.255.255.255'],   // Multicast & reserved
         ];
-        foreach ($blockedRanges as $range) {
-            if ($long >= ip2long($range[0]) && $long <= ip2long($range[1])) {
+        foreach ($extraBlocked as $range) {
+            $start = sprintf('%u', ip2long($range[0]));
+            $end = sprintf('%u', ip2long($range[1]));
+            $cur = sprintf('%u', $long);
+            if ((float)$cur >= (float)$start && (float)$cur <= (float)$end) {
                 return true;
             }
         }
         return false;
     }
+
+    // IPv6 checks
+    if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 | FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+        return true;
+    }
+    $firstByte = ord($packed[0]);
+    // ULA fc00::/7 (0xfc, 0xfd), link-local fe80::/10, multicast ff00::/8
+    if (($firstByte & 0xFE) === 0xFC || $firstByte === 0xFF) {
+        return true;
+    }
+    if ($firstByte === 0xFE && (ord($packed[1]) & 0xC0) === 0x80) {
+        return true;
+    }
+    // 6to4 / Teredo / discard / doc ranges
     $lower = strtolower($ip);
-    return $lower === '::1' || $lower === '::' || bimi_starts_with($lower, 'fe80:');
+    if (bimi_starts_with($lower, '2001:db8:') || bimi_starts_with($lower, '100::')) {
+        return true;
+    }
+    return false;
 }
 
 /**
- * Performs an HTTPS GET request with strict safety limits (size, timeout, protocol).
+ * Resolves a hostname (or validates literal IP) and rejects if any resolved address is blocked.
+ *
+ * @return array{ok:bool,ips:array<int,string>,error:string}
+ */
+function bimi_resolve_safe_host(string $host, ?callable $resolver = null): array
+{
+    $cleanHost = strtolower(trim($host, '[]'));
+    if ($cleanHost === '' || $cleanHost === 'localhost' || substr($cleanHost, -6) === '.local' || substr($cleanHost, -10) === '.localhost') {
+        return ['ok' => false, 'ips' => [], 'error' => 'Target host is blocked'];
+    }
+
+    if (filter_var($cleanHost, FILTER_VALIDATE_IP)) {
+        if (bimi_is_blocked_ip($cleanHost)) {
+            return ['ok' => false, 'ips' => [], 'error' => 'Target IP is blocked'];
+        }
+        return ['ok' => true, 'ips' => [$cleanHost], 'error' => ''];
+    }
+
+    $ips = [];
+    if ($resolver !== null) {
+        $ips = (array)$resolver($cleanHost);
+    } else {
+        $recs = @dns_get_record($cleanHost, DNS_A | DNS_AAAA);
+        if (is_array($recs)) {
+            foreach ($recs as $r) {
+                if (!empty($r['ip'])) {
+                    $ips[] = (string)$r['ip'];
+                } elseif (!empty($r['ipv6'])) {
+                    $ips[] = (string)$r['ipv6'];
+                }
+            }
+        }
+        if (empty($ips)) {
+            $v4 = @gethostbynamel($cleanHost);
+            if (is_array($v4)) {
+                $ips = $v4;
+            }
+        }
+    }
+
+    $ips = array_values(array_unique(array_filter($ips, static function ($ip): bool {
+        return is_string($ip) && filter_var($ip, FILTER_VALIDATE_IP) !== false;
+    })));
+
+    if (empty($ips)) {
+        return ['ok' => false, 'ips' => [], 'error' => 'Host could not be resolved: ' . $cleanHost];
+    }
+
+    foreach ($ips as $ip) {
+        if (bimi_is_blocked_ip($ip)) {
+            return ['ok' => false, 'ips' => [], 'error' => 'Resolved IP (' . $ip . ') is in a restricted/private range'];
+        }
+    }
+
+    return ['ok' => true, 'ips' => $ips, 'error' => ''];
+}
+
+function bimi_resolve_redirect_url(string $baseUrl, string $location): string
+{
+    $location = trim($location);
+    if ($location === '') {
+        return '';
+    }
+    if (preg_match('#^https?://#i', $location)) {
+        return $location;
+    }
+    $p = parse_url($baseUrl);
+    if (!is_array($p) || empty($p['scheme']) || empty($p['host'])) {
+        return '';
+    }
+    $origin = $p['scheme'] . '://' . $p['host'] . (isset($p['port']) ? ':' . $p['port'] : '');
+    if (bimi_starts_with($location, '//')) {
+        return $p['scheme'] . ':' . $location;
+    }
+    if ($location[0] === '/') {
+        return $origin . $location;
+    }
+    $basePath = (string)($p['path'] ?? '/');
+    $dir = rtrim(substr($basePath, 0, (int)strrpos($basePath, '/') + 1), '/');
+    return $origin . $dir . '/' . $location;
+}
+
+/**
+ * SSRF-hardened HTTPS client:
+ * - Allows only HTTPS (no userinfo, no HTTP downgrade).
+ * - Resolves DNS up front, blocks private/loopback/link-local/CGNAT/ULA IPs, and pins via CURLOPT_RESOLVE.
+ * - Disables CURLOPT_FOLLOWLOCATION and validates every redirect hop manually before connecting.
  *
  * @return array{ok:bool,status:int,content_type:string,body:string,effective_url:string,error:string}
  */
-function bimi_http_get(string $url, int $maxBytes = 262144, int $timeout = 10): array
-{
-    if (!bimi_valid_https_url($url)) {
-        return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $url, 'error' => 'Invalid HTTPS URL'];
-    }
-    $host = (string)(parse_url($url, PHP_URL_HOST) ?? '');
-    if ($host !== '') {
-        $ip = @gethostbyname($host);
-        if ($ip !== $host && bimi_is_blocked_ip($ip)) {
-            return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $url, 'error' => 'Target IP is blocked'];
-        }
+function bimi_http_request(
+    string $method,
+    string $url,
+    array $headers = [],
+    ?string $body = null,
+    int $maxBytes = 262144,
+    int $timeout = 10,
+    int $maxRedirects = 0,
+    ?callable $resolver = null,
+    ?callable $transport = null
+): array {
+    if (!function_exists('curl_init') && $transport === null) {
+        return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $url, 'error' => 'PHP cURL extension is required'];
     }
 
-    if (function_exists('curl_init')) {
-        $ch = curl_init($url);
-        $body = '';
-        $overflow = false;
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => false,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_MAXREDIRS => 4,
-            CURLOPT_CONNECTTIMEOUT => $timeout,
-            CURLOPT_TIMEOUT => $timeout,
-            CURLOPT_SSL_VERIFYPEER => true,
-            CURLOPT_SSL_VERIFYHOST => 2,
-            CURLOPT_USERAGENT => 'BIMI-Manager-cPanel/' . BIMI_MANAGER_VERSION,
-            CURLOPT_WRITEFUNCTION => static function ($chHandle, string $chunk) use (&$body, &$overflow, $maxBytes): int {
-                $len = strlen($chunk);
-                if (strlen($body) + $len > $maxBytes) {
-                    $overflow = true;
-                    return 0;
-                }
-                $body .= $chunk;
-                return $len;
-            },
-        ]);
-        if (defined('CURLPROTO_HTTPS')) {
-            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-            curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
-        }
-        $execOk = curl_exec($ch);
-        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $ctype = (string)(curl_getinfo($ch, CURLINFO_CONTENT_TYPE) ?: '');
-        $effectiveUrl = (string)(curl_getinfo($ch, CURLINFO_EFFECTIVE_URL) ?: $url);
-        $err = curl_error($ch);
-        curl_close($ch);
+    $currentUrl = trim($url);
+    $method = strtoupper(trim($method));
 
-        if ($overflow) {
-            return ['ok' => false, 'status' => $status, 'content_type' => $ctype, 'body' => '', 'effective_url' => $effectiveUrl, 'error' => 'Response exceeded maximum allowed size (' . $maxBytes . ' bytes)'];
+    for ($hop = 0; $hop <= $maxRedirects; $hop++) {
+        if (!bimi_valid_https_url($currentUrl)) {
+            return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $currentUrl, 'error' => 'Invalid or non-HTTPS URL'];
         }
-        if ($execOk === false) {
-            return ['ok' => false, 'status' => $status, 'content_type' => $ctype, 'body' => '', 'effective_url' => $effectiveUrl, 'error' => $err !== '' ? $err : 'HTTP request failed'];
+        $parts = parse_url($currentUrl);
+        $host = (string)($parts['host'] ?? '');
+        $port = (int)($parts['port'] ?? 443);
+
+        $resolved = bimi_resolve_safe_host($host, $resolver);
+        if (!$resolved['ok']) {
+            return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $currentUrl, 'error' => $resolved['error']];
         }
+
+        if ($transport !== null) {
+            $resp = $transport($method, $currentUrl, $headers, $body, $resolved['ips']);
+        } else {
+            $resp = bimi_curl_single_hop($method, $currentUrl, $host, $port, $resolved['ips'], $headers, $body, $maxBytes, $timeout);
+        }
+
+        if (!empty($resp['error']) && $resp['status'] === 0) {
+            return $resp;
+        }
+
+        $status = (int)$resp['status'];
+        if ($status >= 300 && $status < 400 && !empty($resp['location'])) {
+            if ($hop >= $maxRedirects) {
+                return ['ok' => false, 'status' => $status, 'content_type' => '', 'body' => '', 'effective_url' => $currentUrl, 'error' => 'Too many redirects or redirects disallowed'];
+            }
+            $nextUrl = bimi_resolve_redirect_url($currentUrl, (string)$resp['location']);
+            if ($nextUrl === '') {
+                return ['ok' => false, 'status' => $status, 'content_type' => '', 'body' => '', 'effective_url' => $currentUrl, 'error' => 'Invalid redirect Location header'];
+            }
+            $currentUrl = $nextUrl;
+            continue;
+        }
+
+        $ok = ($status >= 200 && $status < 300);
         return [
-            'ok' => ($status >= 200 && $status < 300),
+            'ok' => $ok,
             'status' => $status,
-            'content_type' => $ctype,
-            'body' => $body,
-            'effective_url' => $effectiveUrl,
-            'error' => ($status >= 200 && $status < 300) ? '' : ('HTTP ' . $status),
+            'content_type' => (string)($resp['content_type'] ?? ''),
+            'body' => (string)($resp['body'] ?? ''),
+            'effective_url' => $currentUrl,
+            'error' => $ok ? '' : ($resp['error'] !== '' ? $resp['error'] : ('HTTP ' . $status)),
         ];
     }
 
-    return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $url, 'error' => 'PHP cURL extension is not available'];
+    return ['ok' => false, 'status' => 0, 'content_type' => '', 'body' => '', 'effective_url' => $currentUrl, 'error' => 'Too many redirects'];
+}
+
+function bimi_curl_single_hop(
+    string $method,
+    string $url,
+    string $host,
+    int $port,
+    array $pinnedIps,
+    array $headers,
+    ?string $body,
+    int $maxBytes,
+    int $timeout
+): array {
+    $ch = curl_init($url);
+    $respBody = '';
+    $overflow = false;
+    $location = '';
+
+    $formattedIps = array_map(static function (string $ip): string {
+        return strpos($ip, ':') !== false ? ('[' . $ip . ']') : $ip;
+    }, $pinnedIps);
+
+    $opts = [
+        CURLOPT_CUSTOMREQUEST => $method,
+        CURLOPT_RETURNTRANSFER => false,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_CONNECTTIMEOUT => $timeout,
+        CURLOPT_TIMEOUT => $timeout,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_HTTPHEADER => $headers,
+        CURLOPT_USERAGENT => 'BIMI-Manager-cPanel/' . BIMI_MANAGER_VERSION,
+        CURLOPT_RESOLVE => [$host . ':' . $port . ':' . implode(',', $formattedIps)],
+        CURLOPT_HEADERFUNCTION => static function ($chHandle, string $headerLine) use (&$location): int {
+            if (stripos($headerLine, 'Location:') === 0) {
+                $location = trim(substr($headerLine, 9));
+            }
+            return strlen($headerLine);
+        },
+        CURLOPT_WRITEFUNCTION => static function ($chHandle, string $chunk) use (&$respBody, &$overflow, $maxBytes): int {
+            $len = strlen($chunk);
+            if (strlen($respBody) + $len > $maxBytes) {
+                $overflow = true;
+                return 0;
+            }
+            $respBody .= $chunk;
+            return $len;
+        },
+    ];
+    if ($body !== null) {
+        $opts[CURLOPT_POSTFIELDS] = $body;
+    }
+    if (defined('CURLPROTO_HTTPS')) {
+        $opts[CURLOPT_PROTOCOLS] = CURLPROTO_HTTPS;
+    }
+    curl_setopt_array($ch, $opts);
+
+    $execOk = curl_exec($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $ctype = (string)(curl_getinfo($ch, CURLINFO_CONTENT_TYPE) ?: '');
+    $err = curl_error($ch);
+    curl_close($ch);
+
+    if ($overflow) {
+        return ['ok' => false, 'status' => 0, 'content_type' => $ctype, 'body' => '', 'location' => '', 'effective_url' => $url, 'error' => 'Response exceeded maximum allowed size (' . $maxBytes . ' bytes)'];
+    }
+    if ($execOk === false) {
+        return ['ok' => false, 'status' => 0, 'content_type' => $ctype, 'body' => '', 'location' => '', 'effective_url' => $url, 'error' => $err !== '' ? $err : 'HTTP request failed'];
+    }
+
+    return [
+        'ok' => ($status >= 200 && $status < 300),
+        'status' => $status,
+        'content_type' => $ctype,
+        'body' => $respBody,
+        'location' => $location,
+        'effective_url' => $url,
+        'error' => '',
+    ];
+}
+
+function bimi_http_get(string $url, int $maxBytes = 262144, int $timeout = 10, ?callable $resolver = null, ?callable $transport = null): array
+{
+    return bimi_http_request('GET', $url, [], null, $maxBytes, $timeout, 4, $resolver, $transport);
 }
 
 /**
  * Generates and verifies stateless HMAC CSRF tokens bound to operator + context.
- * Avoids PHP session cookie conflicts inside cPanel LiveAPI / WHM cpsrvd.
+ * Fails closed (throws RuntimeException on token generation / returns false on verification)
+ * if a cryptographically random secret cannot be stored or read.
  */
 function bimi_csrf_secret(SettingsStore $store): string
 {
     $secret = $store->getOrCreateCsrfSecret();
-    if ($secret !== '') {
-        return $secret;
+    if (strlen($secret) < 32) {
+        throw new RuntimeException('Cannot initialize secure CSRF storage.');
     }
-    // Fallback deterministic server/process secret if storage directory is read-only
-    return hash('sha256', __FILE__ . '|' . php_uname('n') . '|' . (string)@fileinode(__FILE__));
+    return $secret;
 }
 
 function bimi_csrf_token(SettingsStore $store, string $context): string
 {
     $secret = bimi_csrf_secret($store);
-    $bucket = (string)floor(time() / 21600); // 6-hour rolling window
+    $bucket = (string)floor(time() / 21600);
     $payload = $context . '|' . $bucket;
     return $bucket . '.' . hash_hmac('sha256', $payload, $secret);
 }
@@ -258,7 +480,11 @@ function bimi_verify_csrf(SettingsStore $store, string $context, string $submitt
     if ($subBucket < $nowBucket - 1 || $subBucket > $nowBucket) {
         return false;
     }
-    $secret = bimi_csrf_secret($store);
+    try {
+        $secret = bimi_csrf_secret($store);
+    } catch (Throwable $e) {
+        return false;
+    }
     $expected = hash_hmac('sha256', $context . '|' . $bucket, $secret);
     return hash_equals($expected, $sig);
 }

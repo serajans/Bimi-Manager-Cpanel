@@ -2,10 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_ZIP="${1:-$(dirname "${ROOT_DIR}")/bimi-manager-cpanel-v1.0.0.zip}"
+OUT_ZIP="${1:-$(dirname "${ROOT_DIR}")/bimi-manager-cpanel-v1.1.0.zip}"
 
 cd "$(dirname "${ROOT_DIR}")"
-rm -f -- "${OUT_ZIP}"
+rm -f -- "${OUT_ZIP}" "${OUT_ZIP}.sha256"
 zip -r "${OUT_ZIP}" "$(basename "${ROOT_DIR}")" \
   -x "*/.git/*" "*/tests/*" "*/.DS_Store"
-echo "Built ${OUT_ZIP}"
+sha256sum "$(basename "${OUT_ZIP}")" > "${OUT_ZIP}.sha256"
+echo "Built ${OUT_ZIP} and ${OUT_ZIP}.sha256"

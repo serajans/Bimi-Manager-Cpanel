@@ -3,19 +3,26 @@ declare(strict_types=1);
 
 /**
  * Automated External DNS Provider synchronization (Cloudflare, Hetzner, DigitalOcean, Bunny.net, Custom Webhook).
- * Enforces DnsZoneHelper::assertBimiWriteAllowed() so SPF, DKIM, and DMARC records are never modified.
+ * Uses SSRF-hardened HTTPS transport (no redirects, private/reserved IP blocking, IP pinning)
+ * and enforces DnsZoneHelper::assertBimiWriteAllowed().
  */
 class ExternalDnsManager
 {
     /** @var callable */
     private $httpFn;
+    /** @var callable|null */
+    private $resolver;
 
     /**
      * @param callable|null $httpFn Optional test transport: fn(string $method, string $url, array $headers, ?string $body): array{ok:bool,status:int,body:string,error:string}
+     * @param callable|null $resolver Optional DNS resolver for webhook SSRF validation tests
      */
-    public function __construct(?callable $httpFn = null)
+    public function __construct(?callable $httpFn = null, ?callable $resolver = null)
     {
-        $this->httpFn = $httpFn ?? [self::class, 'defaultHttp'];
+        $this->resolver = $resolver;
+        $this->httpFn = $httpFn ?? static function (string $method, string $url, array $headers, ?string $body) use ($resolver): array {
+            return self::defaultHttp($method, $url, $headers, $body, $resolver);
+        };
     }
 
     public function upsertBimiRecord(array $cfg, string $domain, string $selector, string $txtValue, int $ttl = 3600): array
@@ -143,7 +150,7 @@ class ExternalDnsManager
             return ['ok' => true, 'message' => 'Cloudflare BIMI TXT synced (' . $fqdn . ').'];
         }
         $err = $json['errors'][0]['message'] ?? ($res['error'] ?: 'Cloudflare API error');
-        return ['ok' => false, 'message' => 'Cloudflare sync failed: ' . $err];
+        return ['ok' => false, 'message' => 'Cloudflare sync failed: ' . self::sanitizeError((string)$err, $cfg)];
     }
 
     private function cloudflareDelete(array $cfg, string $domain, string $fqdn): array
@@ -219,7 +226,7 @@ class ExternalDnsManager
         }
         return $res['ok']
             ? ['ok' => true, 'message' => 'Hetzner DNS BIMI TXT synced (' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'Hetzner sync failed: ' . $res['error']];
+            : ['ok' => false, 'message' => 'Hetzner sync failed: ' . self::sanitizeError((string)$res['error'], $cfg)];
     }
 
     private function hetznerDelete(array $cfg, string $domain, string $fqdn): array
@@ -292,7 +299,7 @@ class ExternalDnsManager
         }
         return $res['ok']
             ? ['ok' => true, 'message' => 'DigitalOcean DNS BIMI TXT synced (' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'DigitalOcean sync failed: ' . $res['error']];
+            : ['ok' => false, 'message' => 'DigitalOcean sync failed: ' . self::sanitizeError((string)$res['error'], $cfg)];
     }
 
     private function digitaloceanDelete(array $cfg, string $domain, string $fqdn): array
@@ -350,7 +357,6 @@ class ExternalDnsManager
         $relName = self::relativeToZone($fqdn, strtolower((string)$zone['Domain']));
         $existingId = null;
         foreach (($zone['Records'] ?? []) as $rec) {
-            // Bunny TXT type is 3
             if ((int)($rec['Type'] ?? -1) === 3 && strtolower((string)($rec['Name'] ?? '')) === $relName) {
                 $existingId = (string)$rec['Id'];
                 break;
@@ -369,7 +375,7 @@ class ExternalDnsManager
         }
         return $res['ok']
             ? ['ok' => true, 'message' => 'Bunny DNS BIMI TXT synced (' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'Bunny DNS sync failed: ' . $res['error']];
+            : ['ok' => false, 'message' => 'Bunny DNS sync failed: ' . self::sanitizeError((string)$res['error'], $cfg)];
     }
 
     private function bunnyDelete(array $cfg, string $domain, string $fqdn): array
@@ -402,8 +408,15 @@ class ExternalDnsManager
     {
         $url = trim((string)($cfg['webhook_url'] ?? ''));
         if (!bimi_valid_https_url($url)) {
-            return ['ok' => false, 'message' => 'Webhook URL must be a valid HTTPS URL.'];
+            return ['ok' => false, 'message' => 'Webhook URL must be a valid HTTPS URL without embedded credentials.'];
         }
+        // Explicit SSRF host/IP verification even before transport runs
+        $host = (string)(parse_url($url, PHP_URL_HOST) ?? '');
+        $resolved = bimi_resolve_safe_host($host, $this->resolver);
+        if (!$resolved['ok']) {
+            return ['ok' => false, 'message' => 'Webhook SSRF protection blocked target: ' . $resolved['error']];
+        }
+
         $headers = ['Content-Type: application/json'];
         if (!empty($cfg['api_token'])) {
             $headers[] = 'Authorization: Bearer ' . trim((string)$cfg['api_token']);
@@ -420,7 +433,7 @@ class ExternalDnsManager
         $res = ($this->httpFn)('POST', $url, $headers, $payload);
         return $res['ok']
             ? ['ok' => true, 'message' => 'External DNS webhook executed (' . $action . ' ' . $fqdn . ').']
-            : ['ok' => false, 'message' => 'Webhook failed: ' . $res['error']];
+            : ['ok' => false, 'message' => 'Webhook failed: ' . self::sanitizeError((string)$res['error'], $cfg)];
     }
 
     private static function relativeToZone(string $fqdn, string $zone): string
@@ -432,45 +445,24 @@ class ExternalDnsManager
         return $fqdn;
     }
 
-    public static function defaultHttp(string $method, string $url, array $headers, ?string $body): array
+    private static function sanitizeError(string $error, array $cfg): string
     {
-        if (!bimi_valid_https_url($url)) {
-            return ['ok' => false, 'status' => 0, 'body' => '', 'error' => 'Invalid HTTPS URL'];
+        $token = trim((string)($cfg['api_token'] ?? ''));
+        if ($token !== '') {
+            $error = str_replace($token, '[REDACTED]', $error);
         }
-        if (!function_exists('curl_init')) {
-            return ['ok' => false, 'status' => 0, 'body' => '', 'error' => 'PHP cURL extension is required'];
-        }
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_CUSTOMREQUEST => strtoupper($method),
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_CONNECTTIMEOUT => 10,
-            CURLOPT_TIMEOUT => 15,
-            CURLOPT_SSL_VERIFYPEER => true,
-            CURLOPT_SSL_VERIFYHOST => 2,
-            CURLOPT_HTTPHEADER => $headers,
-            CURLOPT_USERAGENT => 'BIMI-Manager-cPanel/' . BIMI_MANAGER_VERSION,
-        ]);
-        if ($body !== null) {
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
-        }
-        if (defined('CURLPROTO_HTTPS')) {
-            curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
-        }
-        $respBody = curl_exec($ch);
-        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $err = curl_error($ch);
-        curl_close($ch);
+        return $error;
+    }
 
-        if ($respBody === false) {
-            return ['ok' => false, 'status' => $status, 'body' => '', 'error' => $err !== '' ? $err : 'HTTP request failed'];
-        }
-        $ok = ($status >= 200 && $status < 300);
+    public static function defaultHttp(string $method, string $url, array $headers, ?string $body, ?callable $resolver = null): array
+    {
+        // maxRedirects = 0: never forward API tokens or webhook payloads across redirects
+        $res = bimi_http_request($method, $url, $headers, $body, 131072, 15, 0, $resolver);
         return [
-            'ok' => $ok,
-            'status' => $status,
-            'body' => (string)$respBody,
-            'error' => $ok ? '' : ('HTTP ' . $status . ' ' . substr((string)$respBody, 0, 200)),
+            'ok' => $res['ok'],
+            'status' => $res['status'],
+            'body' => $res['body'],
+            'error' => $res['error'],
         ];
     }
 }

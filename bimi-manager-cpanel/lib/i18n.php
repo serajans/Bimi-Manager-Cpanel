@@ -130,6 +130,13 @@ class BimiI18n
                 'col_ns' => 'DNS Konumu',
                 'col_action' => 'İşlem',
                 'btn_manage' => 'Yönet',
+                'audit_title' => 'Son İşlem Kayıtları (Audit Log)',
+                'overview_showing' => 'Gösterilen: {from}–{to} / Toplam {total} alan adı',
+                'prev_page' => 'Önceki',
+                'next_page' => 'Sonraki',
+                'filter_btn' => 'Filtrele',
+                'include_pub_dns' => 'Canlı genel DNS kontrolü (sayfa başına)',
+                'csrf_storage_error' => 'Güvenli CSRF anahtar deposu oluşturulamadı; güvenlik nedeniyle değişiklik işlemleri devre dışı bırakıldı.',
             ],
             'en' => [
                 'app_title' => 'BIMI Manager',
@@ -216,6 +223,13 @@ class BimiI18n
                 'col_ns' => 'DNS Location',
                 'col_action' => 'Action',
                 'btn_manage' => 'Manage',
+                'audit_title' => 'Recent Audit Log',
+                'overview_showing' => 'Showing {from}–{to} of {total} domains',
+                'prev_page' => 'Previous',
+                'next_page' => 'Next',
+                'filter_btn' => 'Filter',
+                'include_pub_dns' => 'Include live public DNS lookup (per page)',
+                'csrf_storage_error' => 'Could not initialize secure CSRF secret storage; write operations are disabled for safety.',
             ],
         ];
     }

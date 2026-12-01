@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ "${EUID}" -ne 0 ]]; then
-  echo "HATA / ERROR: Bu kurulum root kullanicisi ile calistirilmalidir (must be run as root)."
+  echo "HATA / ERROR: Bu kurulum root kullanicisi ile calistirilmalidir (must be run as root)." >&2
   exit 1
 fi
 
@@ -20,20 +20,20 @@ HOOKS_BIN="/usr/local/cpanel/bin/manage_hooks"
 CP_PHP="/usr/local/cpanel/3rdparty/bin/php"
 SPRITE_GEN="/usr/local/cpanel/bin/sprite_generator"
 
-for req in "${INSTALLER}" "${APPCONFIG_BIN}" "/usr/local/cpanel/php/cpanel.php" "/usr/local/cpanel/php/WHM.php"; do
+for req in "${INSTALLER}" "${APPCONFIG_BIN}" "${CP_PHP}" "/usr/local/cpanel/php/cpanel.php" "/usr/local/cpanel/php/WHM.php"; do
   if [[ ! -e "${req}" ]]; then
-    echo "HATA / ERROR: Gerekli cPanel/WHM bileseni bulunamadi: ${req}"
+    echo "HATA / ERROR: Gerekli cPanel/WHM bileseni bulunamadi: ${req}" >&2
     exit 1
   fi
 done
 
 if [[ ! -f "${SRC_DIR}/install.json" || ! -f "${SRC_DIR}/cpanel/index.live.php" || ! -f "${SRC_DIR}/whm/index.php" ]]; then
-  echo "HATA / ERROR: Paket yapisi eksik. ZIP dosyasini tam olarak cikarin."
+  echo "HATA / ERROR: Paket yapisi eksik. ZIP dosyasini tam olarak cikarin." >&2
   exit 1
 fi
 
 echo "==> [1/6] Kalici paket deposu hazirlaniyor (${STORE_DIR})..."
-mkdir -p "${STORE_DIR}" "${PKG_DIR}"
+mkdir -p "${STORE_DIR}"
 chmod 0700 "${STORE_DIR}"
 rm -rf -- "${PKG_DIR}"
 mkdir -p "${PKG_DIR}"
@@ -73,8 +73,9 @@ if [[ -x "${SPRITE_GEN}" && -d "${CPANEL_BASE}/assets/application_icons" ]]; the
 fi
 
 echo "==> [4/6] Tum cPanel ozellik listelerinde (Feature Lists) bimi_manager etkinlestiriliyor..."
-if [[ -x "${CP_PHP}" && -f "${PKG_DIR}/scripts/sync_features.php" ]]; then
-  "${CP_PHP}" "${PKG_DIR}/scripts/sync_features.php" || true
+if ! "${CP_PHP}" "${PKG_DIR}/scripts/sync_features.php"; then
+  echo "HATA / ERROR: WHM Feature Lists guncellenemedi. Yukaridaki ciktiyi kontrol edin." >&2
+  exit 1
 fi
 
 echo "==> [5/6] WHM Root Eklentisi AppConfig ile kaydediliyor..."

@@ -44,6 +44,13 @@ class UiRenderer
             'vmcUrlInput' => trim((string)($_POST['vmc_url'] ?? '')),
         ];
 
+        $csrfToken = '';
+        try {
+            $csrfToken = bimi_csrf_token($store, $csrfContext);
+        } catch (Throwable $e) {
+            $state['notices'][] = ['type' => 'error', 'text' => $i18n->t('csrf_storage_error')];
+        }
+
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             self::handlePost($adapter, $store, $domainMap, $i18n, $csrfContext, $state);
         }
@@ -52,8 +59,8 @@ class UiRenderer
         $selector = $state['selector'];
 
         $inspector = new DnsInspector();
-        $localZone = $selectedDomain !== '' ? $adapter->parseLocalZone($selectedDomain) : null;
-        $inspection = $selectedDomain !== '' ? $inspector->inspectDomain($selectedDomain, $selector, $localZone, $lang) : null;
+        $localZone = ($selectedDomain !== '' && $activeTab === 'manage') ? $adapter->parseLocalZone($selectedDomain) : null;
+        $inspection = ($selectedDomain !== '' && $activeTab === 'manage') ? $inspector->inspectDomain($selectedDomain, $selector, $localZone, $lang, true) : null;
 
         if ($inspection !== null) {
             $activeBimi = $inspection['bimi']['local'] ?? $inspection['bimi']['public'] ?? null;
@@ -76,11 +83,42 @@ class UiRenderer
         $selectedMeta = $domainMap[$selectedDomain] ?? null;
         $extCfg = self::resolveExternalDnsConfig($adapter, $store, $selectedMeta, $selectedDomain);
 
-        $overviewRows = [];
+        // Paginated & searchable WHM server overview across ALL domains (no 150 cap)
+        $rawPerPage = (int)($_GET['per_page'] ?? 50);
+        $overview = [
+            'rows' => [],
+            'query' => trim((string)($_GET['q'] ?? '')),
+            'page' => max(1, (int)($_GET['page'] ?? 1)),
+            'per_page' => in_array($rawPerPage, [25, 50, 100], true) ? $rawPerPage : 50,
+            'pub_dns' => !empty($_GET['pubdns']),
+            'total' => 0,
+            'total_pages' => 1,
+            'from' => 0,
+            'to' => 0,
+        ];
+
         if ($activeTab === 'overview' && $adapter->getMode() === 'whm') {
-            foreach (array_slice($allDomains, 0, 150) as $d) {
+            $qLower = strtolower($overview['query']);
+            $filtered = $qLower === '' ? $allDomains : array_values(array_filter($allDomains, static function (array $d) use ($qLower): bool {
+                return strpos(strtolower($d['domain']), $qLower) !== false || strpos(strtolower($d['user']), $qLower) !== false;
+            }));
+
+            $overview['total'] = count($filtered);
+            $overview['total_pages'] = max(1, (int)ceil($overview['total'] / $overview['per_page']));
+            if ($overview['page'] > $overview['total_pages']) {
+                $overview['page'] = $overview['total_pages'];
+            }
+            $offset = ($overview['page'] - 1) * $overview['per_page'];
+            $pageSlice = array_slice($filtered, $offset, $overview['per_page']);
+            $overview['from'] = $overview['total'] > 0 ? ($offset + 1) : 0;
+            $overview['to'] = $offset + count($pageSlice);
+
+            foreach ($pageSlice as $d) {
                 $lz = $adapter->parseLocalZone($d['domain']);
-                $overviewRows[] = ['meta' => $d, 'ins' => $inspector->inspectDomain($d['domain'], 'default', $lz, $lang)];
+                $overview['rows'][] = [
+                    'meta' => $d,
+                    'ins' => $inspector->inspectDomain($d['domain'], 'default', $lz, $lang, $overview['pub_dns']),
+                ];
             }
         }
 
@@ -102,8 +140,9 @@ class UiRenderer
             'logoUrlInput' => $state['logoUrlInput'],
             'vmcUrlInput' => $state['vmcUrlInput'],
             'extCfg' => $extCfg,
-            'csrfToken' => bimi_csrf_token($store, $csrfContext),
-            'overviewRows' => $overviewRows,
+            'csrfToken' => $csrfToken,
+            'overview' => $overview,
+            'auditEntries' => $store->readRecentAudit(10),
         ]);
     }
 
@@ -137,11 +176,13 @@ class UiRenderer
         $postedDomain = strtolower(trim((string)($_POST['domain'] ?? '')));
         $postedSelector = strtolower(trim((string)($_POST['selector'] ?? 'default')));
         $domainValid = ($postedDomain !== '' && isset($domainMap[$postedDomain]));
+        $operator = $adapter->getOperatorName();
 
         if (isset($_POST['action_save_ext_dns'])) {
             $scopeDomain = (!empty($_POST['scope_domain_only']) && $domainValid) ? $postedDomain : '';
             $targetStore = self::resolveDomainStore($adapter, $store, $domainMap[$postedDomain] ?? null);
             $ok = $targetStore->saveExternalDnsConfig($_POST, $scopeDomain);
+            $store->appendAudit($operator, $scopeDomain ?: '*', 'save_external_dns', $ok, (string)($_POST['provider'] ?? 'none'));
             $state['notices'][] = [
                 'type' => $ok ? 'success' : 'error',
                 'text' => $ok ? $i18n->t('settings_saved') : 'Could not save settings file.',
@@ -166,20 +207,27 @@ class UiRenderer
         $domainMeta = $domainMap[$postedDomain];
 
         if (isset($_POST['action_upload_svg']) || isset($_POST['action_validate_svg_only'])) {
-            self::handleSvgUpload($adapter, $postedDomain, isset($_POST['action_validate_svg_only']), $lang, $state);
+            self::handleSvgUpload($adapter, $store, $operator, $postedDomain, isset($_POST['action_validate_svg_only']), $lang, $state);
         } elseif (isset($_POST['action_validate_svg_url'])) {
             self::handleSvgUrlValidation($i18n, $lang, $state);
         } elseif (isset($_POST['action_check_vmc'])) {
             self::handleVmcCheck($postedDomain, $lang, $state);
         } elseif (isset($_POST['action_save_bimi'])) {
-            self::handleSaveBimi($adapter, $store, $domainMeta, $postedDomain, $postedSelector, $i18n, $lang, $state);
+            self::handleSaveBimi($adapter, $store, $operator, $domainMeta, $postedDomain, $postedSelector, $i18n, $lang, $state);
         } elseif (isset($_POST['action_delete_bimi'])) {
-            self::handleDeleteBimi($adapter, $store, $domainMeta, $postedDomain, $postedSelector, $state);
+            self::handleDeleteBimi($adapter, $store, $operator, $domainMeta, $postedDomain, $postedSelector, $state);
         }
     }
 
-    private static function handleSvgUpload(AdapterInterface $adapter, string $domain, bool $validateOnly, string $lang, array &$state): void
-    {
+    private static function handleSvgUpload(
+        AdapterInterface $adapter,
+        SettingsStore $store,
+        string $operator,
+        string $domain,
+        bool $validateOnly,
+        string $lang,
+        array &$state
+    ): void {
         if (empty($_FILES['svg_file']) || !is_array($_FILES['svg_file']) || ($_FILES['svg_file']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
             $state['notices'][] = ['type' => 'error', 'text' => $lang === 'en' ? 'Please choose a valid .svg file to upload.' : 'Lütfen yüklenecek geçerli bir .svg dosyası seçin.'];
             return;
@@ -205,6 +253,7 @@ class UiRenderer
         $state['svgReport'] = $svgReport;
 
         if (!$svgReport['ok']) {
+            $store->appendAudit($operator, $domain, 'validate_svg', false, implode('; ', $svgReport['errors']));
             $state['notices'][] = ['type' => 'error', 'text' => $lang === 'en' ? 'SVG failed Tiny-PS validation. See technical errors below.' : 'SVG, Tiny-PS teknik doğrulamasından geçemedi. Ayrıntılar aşağıda listelendi.'];
             return;
         }
@@ -214,6 +263,7 @@ class UiRenderer
             $state['notices'][] = ['type' => 'info', 'text' => ($lang === 'en' ? 'Normalized SVG Tiny-PS attributes: ' : 'SVG Tiny-PS uyumluluğu için otomatik düzeltmeler uygulandı: ') . implode(', ', $changes)];
         }
         if ($validateOnly) {
+            $store->appendAudit($operator, $domain, 'validate_svg', true, 'sha256=' . $svgReport['info']['sha256']);
             $state['notices'][] = ['type' => 'success', 'text' => $lang === 'en' ? 'SVG Tiny-PS validation passed.' : 'SVG Tiny-PS teknik doğrulaması başarılı.'];
             return;
         }
@@ -224,11 +274,28 @@ class UiRenderer
             $targetName = $origName;
         }
         $saveRes = $adapter->saveLogoFile($domain, $targetDir, $targetName, $svgContent);
-        if ($saveRes['ok']) {
-            $state['logoUrlInput'] = $saveRes['url'];
-            $state['notices'][] = ['type' => 'success', 'text' => ($lang === 'en' ? 'SVG saved to account: ' : 'SVG hesaba kaydedildi: ') . $saveRes['path'] . ' (' . $saveRes['url'] . ')'];
-        } else {
+        $store->appendAudit($operator, $domain, 'upload_svg', $saveRes['ok'], $saveRes['ok'] ? $saveRes['url'] : $saveRes['message']);
+
+        if (!$saveRes['ok']) {
             $state['notices'][] = ['type' => 'error', 'text' => $saveRes['message']];
+            return;
+        }
+
+        $state['logoUrlInput'] = $saveRes['url'];
+        $state['notices'][] = ['type' => 'success', 'text' => ($lang === 'en' ? 'SVG saved to account: ' : 'SVG hesaba kaydedildi: ') . $saveRes['path'] . ' (' . $saveRes['url'] . ')'];
+
+        // Verify live published URL matches uploaded SHA-256 & MIME type
+        $liveCheck = bimi_http_get($saveRes['url'], 65536, 8);
+        if (!$liveCheck['ok']) {
+            $state['notices'][] = ['type' => 'warning', 'text' => ($lang === 'en' ? 'Uploaded file is not yet reachable at HTTPS URL: ' : 'Yüklenen dosya henüz HTTPS URL üzerinden doğrulanamadı: ') . $liveCheck['error']];
+        } elseif (hash('sha256', $liveCheck['body']) !== $svgReport['info']['sha256']) {
+            $state['notices'][] = ['type' => 'warning', 'text' => $lang === 'en'
+                ? 'Published HTTPS file content differs from uploaded SVG (possible CDN cache or rewrite).'
+                : 'Canlı HTTPS adresindeki dosya içeriği yüklenen SVG ile farklı (CDN önbelleği veya yönlendirme olabilir).'];
+        } else {
+            $state['notices'][] = ['type' => 'success', 'text' => $lang === 'en'
+                ? 'Live HTTPS publication verified (SHA-256 matches uploaded SVG).'
+                : 'Canlı HTTPS yayını doğrulandı (SHA-256 yüklenen SVG ile birebir eşleşiyor).'];
         }
     }
 
@@ -266,7 +333,7 @@ class UiRenderer
             'text' => $vmcReport['ok']
                 ? ($vmcReport['status'] === 'empty'
                     ? $vmcReport['warnings'][0]
-                    : ($lang === 'en' ? 'VMC/CMC certificate verified.' : 'VMC/CMC sertifikası doğrulandı.'))
+                    : ($lang === 'en' ? 'VMC/CMC certificate and trust chain verified.' : 'VMC/CMC sertifikası ve güven zinciri doğrulandı.'))
                 : implode(' ', $vmcReport['errors']),
         ];
     }
@@ -274,6 +341,7 @@ class UiRenderer
     private static function handleSaveBimi(
         AdapterInterface $adapter,
         SettingsStore $store,
+        string $operator,
         array $domainMeta,
         string $domain,
         string $selector,
@@ -297,12 +365,14 @@ class UiRenderer
         if (!empty($_POST['sync_local_cpanel'])) {
             $didWork = true;
             $localRes = $adapter->upsertBimiTxtRecord($domain, $selector, $txtVal, $ttl);
+            $store->appendAudit($operator, $domain, 'upsert_local_bimi', $localRes['ok'], $selector . ': ' . $localRes['message']);
             $state['notices'][] = ['type' => $localRes['ok'] ? 'success' : 'error', 'text' => $localRes['message']];
         }
         if (!empty($_POST['sync_external_dns'])) {
             $didWork = true;
             $extCfg = self::resolveExternalDnsConfig($adapter, $store, $domainMeta, $domain);
             $extRes = (new ExternalDnsManager())->upsertBimiRecord($extCfg, $domain, $selector, $txtVal, $ttl);
+            $store->appendAudit($operator, $domain, 'upsert_external_bimi', $extRes['ok'], ($extCfg['provider'] ?? 'none') . ': ' . $extRes['message']);
             $state['notices'][] = ['type' => $extRes['ok'] ? 'success' : 'warning', 'text' => $extRes['message']];
         }
         if (!$didWork) {
@@ -313,6 +383,7 @@ class UiRenderer
     private static function handleDeleteBimi(
         AdapterInterface $adapter,
         SettingsStore $store,
+        string $operator,
         array $domainMeta,
         string $domain,
         string $selector,
@@ -320,11 +391,13 @@ class UiRenderer
     ): void {
         if (!empty($_POST['sync_local_cpanel'])) {
             $delRes = $adapter->deleteBimiTxtRecord($domain, $selector);
+            $store->appendAudit($operator, $domain, 'delete_local_bimi', $delRes['ok'], $selector . ': ' . $delRes['message']);
             $state['notices'][] = ['type' => $delRes['ok'] ? 'success' : 'error', 'text' => $delRes['message']];
         }
         if (!empty($_POST['sync_external_dns'])) {
             $extCfg = self::resolveExternalDnsConfig($adapter, $store, $domainMeta, $domain);
             $extDel = (new ExternalDnsManager())->deleteBimiRecord($extCfg, $domain, $selector);
+            $store->appendAudit($operator, $domain, 'delete_external_bimi', $extDel['ok'], ($extCfg['provider'] ?? 'none') . ': ' . $extDel['message']);
             $state['notices'][] = ['type' => $extDel['ok'] ? 'success' : 'warning', 'text' => $extDel['message']];
         }
     }
@@ -372,7 +445,8 @@ class UiRenderer
         $vmcUrlInput = $v['vmcUrlInput'];
         $extCfg = $v['extCfg'];
         $csrfToken = $v['csrfToken'];
-        $overviewRows = $v['overviewRows'];
+        $overview = $v['overview'];
+        $auditEntries = $v['auditEntries'];
         $isWhm = $adapter->getMode() === 'whm';
         $exampleTxt = DnsZoneHelper::buildBimiTxtValue(
             $logoUrlInput !== '' ? $logoUrlInput : ('https://' . ($selectedDomain ?: 'example.com') . '/.well-known/bimi/logo.svg'),
@@ -422,6 +496,7 @@ class UiRenderer
 .bm-table th{background:#f8fafc;font-weight:700;color:#475569}
 .bm-check{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;font-weight:500;cursor:pointer}
 .bm-check input{width:auto}
+.bm-pager{display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:10px;flex-wrap:wrap}
 @media(max-width:860px){.bm-grid-4{grid-template-columns:repeat(2,minmax(0,1fr))}.bm-grid-2{grid-template-columns:1fr}}
 @media(max-width:520px){.bm-grid-4{grid-template-columns:1fr}}
 </style>
@@ -429,7 +504,7 @@ class UiRenderer
 <div class="bm-wrap">
   <div class="bm-header">
     <div>
-      <h1 class="bm-title"><?=bimi_h($i18n->t('app_title'))?> <span class="bm-pill"><?=bimi_h($isWhm ? $i18n->t('whm_badge') : $i18n->t('cpanel_badge'))?> (<?=bimi_h($adapter->getOperatorName())?>)</span></h1>
+      <h1 class="bm-title"><?=bimi_h($i18n->t('app_title'))?> v<?=bimi_h(BIMI_MANAGER_VERSION)?> <span class="bm-pill"><?=bimi_h($isWhm ? $i18n->t('whm_badge') : $i18n->t('cpanel_badge'))?> (<?=bimi_h($adapter->getOperatorName())?>)</span></h1>
       <div class="bm-sub"><?=bimi_h($isWhm ? $i18n->t('app_subtitle_whm') : $i18n->t('app_subtitle_cpanel'))?></div>
     </div>
     <div class="bm-badges">
@@ -454,7 +529,25 @@ class UiRenderer
   <?php if ($activeTab === 'overview' && $isWhm): ?>
   <div class="bm-card">
     <h2><?=bimi_h($i18n->t('tab_overview'))?></h2>
-    <input type="text" id="bm-filter" class="bm-input" placeholder="<?=bimi_h($i18n->t('search_domain'))?>" style="margin-bottom:12px" oninput="bmFilterTable(this.value)">
+    <form method="get" class="bm-row" style="margin-bottom:12px">
+      <input type="hidden" name="tab" value="overview">
+      <input type="hidden" name="lang" value="<?=bimi_h($lang)?>">
+      <div class="bm-col">
+        <input type="text" name="q" class="bm-input" value="<?=bimi_h($overview['query'])?>" placeholder="<?=bimi_h($i18n->t('search_domain'))?>">
+      </div>
+      <div class="bm-col" style="max-width:130px">
+        <select name="per_page" class="bm-select">
+          <?php foreach ([25, 50, 100] as $pp): ?>
+            <option value="<?=$pp?>" <?=$overview['per_page']===$pp?'selected':''?>><?=$pp?> / sayfa</option>
+          <?php endforeach; ?>
+        </select>
+      </div>
+      <label class="bm-check" style="margin-top:0"><input type="checkbox" name="pubdns" value="1" <?=$overview['pub_dns']?'checked':''?>> <?=bimi_h($i18n->t('include_pub_dns'))?></label>
+      <button type="submit" class="bm-btn bm-btn-primary"><?=bimi_h($i18n->t('filter_btn'))?></button>
+    </form>
+
+    <div class="bm-hint" style="margin-bottom:8px"><?=bimi_h($i18n->t('overview_showing', ['from' => $overview['from'], 'to' => $overview['to'], 'total' => $overview['total']]))?></div>
+
     <div style="overflow-x:auto">
       <table class="bm-table" id="bm-overview-table">
         <thead>
@@ -468,7 +561,7 @@ class UiRenderer
           </tr>
         </thead>
         <tbody>
-          <?php foreach ($overviewRows as $row):
+          <?php foreach ($overview['rows'] as $row):
             $m = $row['meta'];
             $ins = $row['ins'];
             $hasBimi = ($ins['bimi']['local'] !== null || $ins['bimi']['public'] !== null);
@@ -485,16 +578,19 @@ class UiRenderer
         </tbody>
       </table>
     </div>
+
+    <div class="bm-pager">
+      <div class="bm-hint">Sayfa <?=bimi_h((string)$overview['page'])?> / <?=bimi_h((string)$overview['total_pages'])?></div>
+      <div class="bm-row">
+        <?php if ($overview['page'] > 1): ?>
+          <a class="bm-btn bm-btn-secondary" href="?tab=overview&amp;q=<?=rawurlencode($overview['query'])?>&amp;per_page=<?=$overview['per_page']?>&amp;pubdns=<?=$overview['pub_dns']?1:0?>&amp;page=<?=$overview['page']-1?>&amp;lang=<?=bimi_h($lang)?>"><?=bimi_h($i18n->t('prev_page'))?></a>
+        <?php endif; ?>
+        <?php if ($overview['page'] < $overview['total_pages']): ?>
+          <a class="bm-btn bm-btn-secondary" href="?tab=overview&amp;q=<?=rawurlencode($overview['query'])?>&amp;per_page=<?=$overview['per_page']?>&amp;pubdns=<?=$overview['pub_dns']?1:0?>&amp;page=<?=$overview['page']+1?>&amp;lang=<?=bimi_h($lang)?>"><?=bimi_h($i18n->t('next_page'))?></a>
+        <?php endif; ?>
+      </div>
+    </div>
   </div>
-  <script>
-  function bmFilterTable(q){
-    q = (q || '').toLowerCase();
-    var rows = document.querySelectorAll('#bm-overview-table tbody tr');
-    for (var i=0;i<rows.length;i++){
-      rows[i].style.display = rows[i].innerText.toLowerCase().indexOf(q) !== -1 ? '' : 'none';
-    }
-  }
-  </script>
   <?php else: ?>
 
   <div class="bm-card">
@@ -532,9 +628,10 @@ class UiRenderer
           <?php if (!empty($inspection['ns']['detected_provider'])): ?> (<?=bimi_h(strtoupper($inspection['ns']['detected_provider']))?>)<?php endif; ?>
         </div></div>
       </div>
-      <?php if (!empty($inspection['ns']['public_ns'])): ?>
-        <div class="bm-hint">NS: <?=bimi_h(implode(', ', $inspection['ns']['public_ns']))?></div>
-      <?php endif; ?>
+      <div class="bm-hint">
+        <?php if (!empty($inspection['ns']['local_ns'])): ?><div><strong>cPanel Zone NS:</strong> <?=bimi_h(implode(', ', $inspection['ns']['local_ns']))?></div><?php endif; ?>
+        <?php if (!empty($inspection['ns']['public_ns'])): ?><div><strong>Public NS:</strong> <?=bimi_h(implode(', ', $inspection['ns']['public_ns']))?></div><?php endif; ?>
+      </div>
       <?php endif; ?>
     <?php endif; ?>
   </div>
@@ -549,6 +646,9 @@ class UiRenderer
           <?=$inspection['dmarc']['ok'] ? bimi_h($i18n->t('dmarc_ok')) : bimi_h($i18n->t('dmarc_not_ready'))?>
         </div>
         <div class="bm-hint"><?=bimi_h($inspection['dmarc']['record'] ?: $inspection['dmarc']['host'])?></div>
+        <?php if (!empty($inspection['dmarc']['org_record']) && $inspection['dmarc']['org_domain'] !== $selectedDomain): ?>
+          <div class="bm-hint">Org (<?=bimi_h($inspection['dmarc']['org_host'])?>): <?=bimi_h($inspection['dmarc']['org_record'])?></div>
+        <?php endif; ?>
       </div>
       <div class="bm-stat">
         <small><?=bimi_h($i18n->t('spf_status'))?></small>
@@ -589,6 +689,9 @@ class UiRenderer
         <?php if ($inspection['bimi']['public'] !== null): ?>
           <div><strong><?=bimi_h($i18n->t('public_dns_record'))?>:</strong> <code><?=bimi_h($inspection['bimi']['public']['raw'])?></code></div>
         <?php endif; ?>
+        <?php if ($inspection['bimi']['local'] !== null && $inspection['bimi']['public'] !== null && !$inspection['bimi']['in_sync']): ?>
+          <div class="bm-warn"><strong><?=bimi_h($i18n->t('sync_mismatch'))?></strong></div>
+        <?php endif; ?>
       </div>
     <?php endif; ?>
   </div>
@@ -616,8 +719,8 @@ class UiRenderer
       </div>
       <label class="bm-check"><input type="checkbox" name="svg_auto_fix" value="1" checked> <?=bimi_h($i18n->t('svg_auto_fix'))?></label>
       <div class="bm-row" style="margin-top:12px">
-        <button type="submit" name="action_upload_svg" value="1" class="bm-btn bm-btn-primary"><?=bimi_h($i18n->t('svg_upload_save'))?></button>
-        <button type="submit" name="action_validate_svg_only" value="1" class="bm-btn bm-btn-secondary"><?=bimi_h($i18n->t('svg_validate_only'))?></button>
+        <button type="submit" name="action_upload_svg" value="1" class="bm-btn bm-btn-primary" <?=$csrfToken===''?'disabled':''?>><?=bimi_h($i18n->t('svg_upload_save'))?></button>
+        <button type="submit" name="action_validate_svg_only" value="1" class="bm-btn bm-btn-secondary" <?=$csrfToken===''?'disabled':''?>><?=bimi_h($i18n->t('svg_validate_only'))?></button>
       </div>
     </form>
 
@@ -662,7 +765,7 @@ class UiRenderer
           <input id="bm-logo-url" name="logo_url" type="url" class="bm-input" value="<?=bimi_h($logoUrlInput)?>" placeholder="https://<?=bimi_h($selectedDomain)?>/.well-known/bimi/logo.svg">
         </div>
         <div>
-          <button type="submit" name="action_validate_svg_url" value="1" class="bm-btn bm-btn-secondary"><?=bimi_h($i18n->t('svg_url_test'))?></button>
+          <button type="submit" name="action_validate_svg_url" value="1" class="bm-btn bm-btn-secondary" <?=$csrfToken===''?'disabled':''?>><?=bimi_h($i18n->t('svg_url_test'))?></button>
         </div>
       </div>
 
@@ -672,7 +775,7 @@ class UiRenderer
           <input id="bm-vmc-url" name="vmc_url" type="url" class="bm-input" value="<?=bimi_h($vmcUrlInput)?>" placeholder="https://<?=bimi_h($selectedDomain)?>/.well-known/bimi/vmc.pem">
         </div>
         <div>
-          <button type="submit" name="action_check_vmc" value="1" class="bm-btn bm-btn-secondary"><?=bimi_h($i18n->t('vmc_check_btn'))?></button>
+          <button type="submit" name="action_check_vmc" value="1" class="bm-btn bm-btn-secondary" <?=$csrfToken===''?'disabled':''?>><?=bimi_h($i18n->t('vmc_check_btn'))?></button>
         </div>
       </div>
       <div class="bm-hint"><?=bimi_h($i18n->t('vmc_hint'))?></div>
@@ -682,7 +785,10 @@ class UiRenderer
           <strong><?=bimi_h($c['mark_type'])?></strong> — CN: <?=bimi_h($c['subject_cn'])?> | Org: <?=bimi_h($c['subject_o'])?> | Issuer: <?=bimi_h($c['issuer_o'])?> |
           <?=bimi_h($c['valid_from'])?> → <?=bimi_h($c['valid_to'])?> (<?=bimi_h((string)$c['days_remaining'])?>d) |
           SAN: <?=bimi_h(implode(', ', $c['san_domains']) ?: '—')?> |
-          BIMI EKU: <?=$c['has_bimi_eku']?'OK':'?'?> | Logotype: <?=$c['has_logotype']?'OK':'?'?>
+          BIMI EKU: <?=$c['has_bimi_eku']?'OK':'FAIL'?> | Logotype: <?=$c['has_logotype']?'OK':'FAIL'?> | Chain: <?=$c['chain_verified']?'VERIFIED':'UNVERIFIED'?>
+          <?php if (!empty($vmcReport['errors'])): ?>
+            <ul class="bm-list"><?php foreach ($vmcReport['errors'] as $e): ?><li><?=bimi_h($e)?></li><?php endforeach; ?></ul>
+          <?php endif; ?>
           <?php if (!empty($vmcReport['warnings'])): ?>
             <ul class="bm-list"><?php foreach ($vmcReport['warnings'] as $w): ?><li><?=bimi_h($w)?></li><?php endforeach; ?></ul>
           <?php endif; ?>
@@ -704,9 +810,9 @@ class UiRenderer
       <label class="bm-check"><input type="checkbox" name="sync_external_dns" value="1" <?=(($extCfg['provider'] ?? 'none') !== 'none') ? 'checked' : ''?>> <?=bimi_h($i18n->t('sync_external_dns'))?> (<?=bimi_h($extCfg['provider'] ?? 'none')?>)</label>
 
       <div class="bm-row" style="margin-top:14px">
-        <button type="submit" name="action_save_bimi" value="1" class="bm-btn bm-btn-primary"><?=bimi_h($i18n->t('btn_save_bimi'))?></button>
+        <button type="submit" name="action_save_bimi" value="1" class="bm-btn bm-btn-primary" <?=$csrfToken===''?'disabled':''?>><?=bimi_h($i18n->t('btn_save_bimi'))?></button>
         <?php if ($inspection['bimi']['local'] !== null || ($extCfg['provider'] ?? 'none') !== 'none'): ?>
-          <button type="submit" name="action_delete_bimi" value="1" class="bm-btn bm-btn-danger" onclick="return confirm('<?=bimi_h($i18n->t('confirm_delete'))?>');"><?=bimi_h($i18n->t('btn_delete_bimi'))?></button>
+          <button type="submit" name="action_delete_bimi" value="1" class="bm-btn bm-btn-danger" <?=$csrfToken===''?'disabled':''?> onclick="return confirm('<?=bimi_h($i18n->t('confirm_delete'))?>');"><?=bimi_h($i18n->t('btn_delete_bimi'))?></button>
         <?php endif; ?>
       </div>
     </form>
@@ -761,10 +867,32 @@ class UiRenderer
       <label class="bm-check"><input type="checkbox" name="scope_domain_only" value="1"> <?=bimi_h($lang==='en' ? 'Apply only to ' . $selectedDomain : 'Yalnızca ' . $selectedDomain . ' alan adına uygula')?></label>
       <label class="bm-check"><input type="checkbox" name="clear_token" value="1"> <?=bimi_h($i18n->t('ext_clear_token'))?></label>
       <div style="margin-top:12px">
-        <button type="submit" name="action_save_ext_dns" value="1" class="bm-btn bm-btn-secondary"><?=bimi_h($i18n->t('ext_save_settings'))?></button>
+        <button type="submit" name="action_save_ext_dns" value="1" class="bm-btn bm-btn-secondary" <?=$csrfToken===''?'disabled':''?>><?=bimi_h($i18n->t('ext_save_settings'))?></button>
       </div>
     </form>
   </div>
+
+  <?php if (!empty($auditEntries)): ?>
+  <div class="bm-card">
+    <h2><?=bimi_h($i18n->t('audit_title'))?></h2>
+    <div style="overflow-x:auto">
+      <table class="bm-table">
+        <thead><tr><th>UTC</th><th>Operator</th><th>Domain</th><th>Action</th><th>Result</th></tr></thead>
+        <tbody>
+          <?php foreach ($auditEntries as $au): ?>
+          <tr>
+            <td><?=bimi_h((string)($au['ts'] ?? ''))?></td>
+            <td><?=bimi_h((string)($au['operator'] ?? ''))?></td>
+            <td><?=bimi_h((string)($au['domain'] ?? ''))?></td>
+            <td><?=bimi_h((string)($au['action'] ?? ''))?></td>
+            <td><span class="<?=!empty($au['ok'])?'bm-ok':'bm-bad'?>"><?=!empty($au['ok'])?'OK':'FAIL'?></span> — <?=bimi_h((string)($au['detail'] ?? ''))?></td>
+          </tr>
+          <?php endforeach; ?>
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <?php endif; ?>
   <?php endif; ?>
   <?php endif; ?>
 </div>

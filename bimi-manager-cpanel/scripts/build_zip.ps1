@@ -1,11 +1,10 @@
 param(
-    [string]$OutZip = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "bimi-manager-cpanel-v1.0.0.zip")
+    [string]$OutZip = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "bimi-manager-cpanel-v1.1.0.zip")
 )
 $ErrorActionPreference = "Stop"
 $pluginDir = Split-Path -Parent $PSScriptRoot
 $rootFolderName = Split-Path -Leaf $pluginDir
 
-# Normalize LF line endings on text assets before packaging for CloudLinux 8.10
 $textExts = @('.sh', '.php', '.json', '.conf', '.svg', '.md', '.ps1')
 Get-ChildItem -Path $pluginDir -Recurse -File | Where-Object { $textExts -contains $_.Extension.ToLower() } | ForEach-Object {
     $raw = [System.IO.File]::ReadAllText($_.FullName)
@@ -15,9 +14,8 @@ Get-ChildItem -Path $pluginDir -Recurse -File | Where-Object { $textExts -contai
     }
 }
 
-if (Test-Path $OutZip) {
-    Remove-Item -Force $OutZip
-}
+if (Test-Path $OutZip) { Remove-Item -Force $OutZip }
+if (Test-Path "$OutZip.sha256") { Remove-Item -Force "$OutZip.sha256" }
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -34,4 +32,8 @@ try {
 } finally {
     $zip.Dispose()
 }
-Write-Host "Built $OutZip"
+
+$hash = (Get-FileHash -Path $OutZip -Algorithm SHA256).Hash.ToLowerInvariant()
+$zipLeaf = Split-Path -Leaf $OutZip
+[System.IO.File]::WriteAllText("$OutZip.sha256", "$hash  $zipLeaf`n", [System.Text.UTF8Encoding]::new($false))
+Write-Host "Built $OutZip ($hash)"

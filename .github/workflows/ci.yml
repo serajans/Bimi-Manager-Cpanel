@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php-version: [ '8.1', '8.2', '8.3' ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          extensions: curl, dom, libxml, openssl, sodium, json
+
+      - name: Lint PHP files
+        run: |
+          find bimi-manager-cpanel tests -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+
+      - name: Syntax check shell scripts & LF endings
+        run: |
+          bash -n bimi-manager-cpanel/install.sh
+          bash -n bimi-manager-cpanel/uninstall.sh
+          bash -n bimi-manager-cpanel/hooks/postupcp.sh
+          bash -n bimi-manager-cpanel/scripts/build_zip.sh
+          python3 -c "
+          import pathlib, sys
+          bad = []
+          for p in pathlib.Path('bimi-manager-cpanel').rglob('*'):
+              if p.is_file() and p.suffix in {'.sh','.php','.json','.conf','.svg','.md'}:
+                  if b'\r\n' in p.read_bytes():
+                      bad.append(str(p))
+          if bad:
+              print('CRLF found in:', bad)
+              sys.exit(1)
+          "
+
+      - name: Run automated test suite
+        run: php tests/run.php

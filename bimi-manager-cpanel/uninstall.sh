@@ -2,10 +2,16 @@
 set -euo pipefail
 
 if [[ "${EUID}" -ne 0 ]]; then
-  echo "HATA / ERROR: Bu kaldirma islemi root kullanicisi ile calistirilmalidir (must be run as root)."
+  echo "HATA / ERROR: Bu kaldirma islemi root kullanicisi ile calistirilmalidir (must be run as root)." >&2
   exit 1
 fi
 
+PURGE_CONFIG=0
+if [[ "${1:-}" == "--purge-config" ]]; then
+  PURGE_CONFIG=1
+fi
+
+SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 STORE_DIR="/var/cpanel/bimi_manager"
 PKG_DIR="${STORE_DIR}/package"
 CPANEL_BASE="/usr/local/cpanel/base/frontend/jupiter"
@@ -16,35 +22,52 @@ WHM_ADDON_ICONS="/usr/local/cpanel/whostmgr/docroot/addon_plugins"
 UNINSTALLER="/usr/local/cpanel/scripts/uninstall_plugin"
 UNREGISTER_APP="/usr/local/cpanel/bin/unregister_appconfig"
 HOOKS_BIN="/usr/local/cpanel/bin/manage_hooks"
+CP_PHP="/usr/local/cpanel/3rdparty/bin/php"
 
-echo "==> [1/4] upcp kalicilik hook'u kaldiriliyor..."
+echo "==> [1/5] WHM Feature Lists uzerinden bimi_manager ozelligi kaldiriliyor..."
+SYNC_SCRIPT=""
+if [[ -f "${PKG_DIR}/scripts/sync_features.php" ]]; then
+  SYNC_SCRIPT="${PKG_DIR}/scripts/sync_features.php"
+elif [[ -f "${SRC_DIR}/scripts/sync_features.php" ]]; then
+  SYNC_SCRIPT="${SRC_DIR}/scripts/sync_features.php"
+fi
+if [[ -x "${CP_PHP}" && -n "${SYNC_SCRIPT}" ]]; then
+  "${CP_PHP}" "${SYNC_SCRIPT}" --remove || echo "UYARI: Feature Manager temizligi kismi basarisiz oldu." >&2
+fi
+
+echo "==> [2/5] upcp kalicilik hook'u kaldiriliyor..."
 if [[ -x "${HOOKS_BIN}" ]]; then
   "${HOOKS_BIN}" delete script "${PKG_DIR}/hooks/postupcp.sh" --manual --category System --event upcp --stage post >/dev/null 2>&1 || true
 fi
 
-echo "==> [2/4] WHM AppConfig kaydi ve dosyalari kaldiriliyor..."
+echo "==> [3/5] WHM AppConfig kaydi ve dosyalari kaldiriliyor..."
 if [[ -x "${UNREGISTER_APP}" ]]; then
   "${UNREGISTER_APP}" bimi_manager >/dev/null 2>&1 || true
 fi
 rm -rf -- "${WHM_CGI_DIR}"
 rm -f -- "${WHM_ADDON_ICONS}/bimi_manager.png"
 
-echo "==> [3/4] cPanel Jupiter eklenti kaydi ve dosyalari kaldiriliyor..."
+echo "==> [4/5] cPanel Jupiter eklenti kaydi ve dosyalari kaldiriliyor..."
 if [[ -x "${UNINSTALLER}" ]]; then
   if [[ -f "${STORE_DIR}/bimi_manager.tar.gz" ]]; then
     "${UNINSTALLER}" "${STORE_DIR}/bimi_manager.tar.gz" --theme=jupiter || true
-  elif [[ -f "$(dirname "$0")/install.json" ]]; then
-    "${UNINSTALLER}" "$(dirname "$0")" --theme=jupiter || true
+  elif [[ -f "${SRC_DIR}/install.json" ]]; then
+    "${UNINSTALLER}" "${SRC_DIR}" --theme=jupiter || true
   fi
 fi
 rm -rf -- "${PLUGIN_DIR}"
 rm -f -- "${CPANEL_BASE}/icons/bimi_manager.svg" "${CPANEL_BASE}/icons/bimi_manager.png"
 
-echo "==> [4/4] Paket deposu temizleniyor..."
+echo "==> [5/5] Paket deposu temizleniyor..."
 rm -rf -- "${PKG_DIR}" "${STORE_DIR}/bimi_manager.tar.gz"
-# Keep user/admin config.json only if user wants? Clean WHM secret/cache if empty.
+if [[ "${PURGE_CONFIG}" -eq 1 ]]; then
+  rm -f -- "${STORE_DIR}/config.json" "${STORE_DIR}/.csrf_secret" "${STORE_DIR}/.enc_key" "${STORE_DIR}/audit.log" "${STORE_DIR}/audit.log.1"
+fi
 rmdir "${STORE_DIR}" 2>/dev/null || true
 
 echo
 echo "BIMI Manager cPanel ve WHM arayuzlerinden tamamen kaldirildi."
 echo "Not: Alan adlarina ait DNS BIMI TXT kayitlari ve yuklenen SVG logo dosyalari bilerek korunur."
+if [[ "${PURGE_CONFIG}" -eq 0 ]]; then
+  echo "Ipucu: WHM API yapilandirma/anahtar dosyalarini da silmek isterseniz '--purge-config' ile calistirin."
+fi

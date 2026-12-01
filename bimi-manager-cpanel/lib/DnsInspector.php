@@ -2,11 +2,16 @@
 declare(strict_types=1);
 
 /**
- * Inspects DMARC, SPF, DKIM (strictly read-only!), BIMI TXT records, and Nameservers
- * combining local cPanel DNS zone data with live public DNS queries.
+ * Inspects DMARC (including organizational domain + sp= enforcement per BIMI Group rules),
+ * SPF, DKIM (strictly read-only!), BIMI TXT records (local zone vs public DNS), and Nameservers.
  */
 class DnsInspector
 {
+    private const MULTIPART_SECOND_LEVEL = [
+        'co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'gen', 'biz', 'info',
+        'av', 'dr', 'k12', 'bel', 'pol', 'web', 'nom', 'name', 'tv', 'me',
+    ];
+
     /** @var callable */
     private $dnsQueryFn;
 
@@ -19,8 +24,6 @@ class DnsInspector
     }
 
     /**
-     * Queries TXT records for a host and merges multi-chunk TXT entries cleanly.
-     *
      * @return array<int, string>
      */
     public function queryPublicTxt(string $host): array
@@ -60,83 +63,159 @@ class DnsInspector
         return $ns;
     }
 
-    /**
-     * Inspects full email auth readiness & BIMI state for a domain.
-     *
-     * @param array<string,mixed>|null $localZone Result from AdapterInterface::parseLocalZone()
-     */
-    public function inspectDomain(string $domain, string $selector = 'default', ?array $localZone = null, string $lang = 'tr'): array
+    public function inspectDomain(string $domain, string $selector = 'default', ?array $localZone = null, string $lang = 'tr', bool $includePublicDns = true): array
     {
         $domain = strtolower(rtrim(trim($domain), '.'));
         $selector = strtolower(trim($selector));
 
-        $dmarc = $this->inspectDmarc($domain, $localZone, $lang);
-        $spf = $this->inspectSpf($domain, $localZone, $lang);
-        $dkim = $this->inspectDkim($domain, $localZone, $lang);
-        $bimi = $this->inspectBimi($domain, $selector, $localZone);
-        $ns = $this->inspectNameservers($domain, $localZone);
-
         return [
             'domain' => $domain,
             'selector' => $selector,
-            'dmarc' => $dmarc,
-            'spf' => $spf,
-            'dkim' => $dkim,
-            'bimi' => $bimi,
-            'ns' => $ns,
+            'dmarc' => $this->inspectDmarc($domain, $localZone, $lang, $includePublicDns),
+            'spf' => $this->inspectSpf($domain, $localZone, $lang, $includePublicDns),
+            'dkim' => $this->inspectDkim($domain, $localZone, $lang, $includePublicDns),
+            'bimi' => $this->inspectBimi($domain, $selector, $localZone, $includePublicDns),
+            'ns' => $this->inspectNameservers($domain, $localZone, $includePublicDns),
         ];
     }
 
     /**
-     * Detailed DMARC evaluation including organizational domain fallback, sp=, pct=, and multiple records.
+     * Determines the organizational domain for a host, respecting local cPanel zone boundaries
+     * and common multi-part ccTLD suffixes (e.g., example.com.tr, example.co.uk).
      */
-    public function inspectDmarc(string $domain, ?array $localZone = null, string $lang = 'tr'): array
+    public static function resolveOrganizationalDomain(string $domain, ?array $localZone = null): string
     {
-        $checkedHost = '_dmarc.' . $domain;
-        $records = $this->getTxtValuesForHost($checkedHost, $localZone);
-        $inheritedFrom = '';
+        $domain = strtolower(rtrim(trim($domain), '.'));
+        $labels = explode('.', $domain);
+        $count = count($labels);
+        if ($count <= 2) {
+            return $domain;
+        }
+        if ($count === 3 && strlen($labels[2]) === 2 && in_array($labels[1], self::MULTIPART_SECOND_LEVEL, true)) {
+            return $domain;
+        }
+        if ($count > 3 && strlen($labels[$count - 1]) === 2 && in_array($labels[$count - 2], self::MULTIPART_SECOND_LEVEL, true)) {
+            $heuristicOrg = implode('.', array_slice($labels, -3));
+        } else {
+            $heuristicOrg = implode('.', array_slice($labels, -2));
+        }
+        if (is_array($localZone) && !empty($localZone['zone'])) {
+            $z = strtolower(rtrim((string)$localZone['zone'], '.'));
+            if (strlen($z) >= strlen($heuristicOrg) && substr($domain, -strlen($z)) === $z) {
+                return $z;
+            }
+        }
+        return $heuristicOrg;
+    }
 
-        // If subdomain lacks its own _dmarc record, check parent / organizational domain per RFC 7489
-        if (empty(self::filterPrefix($records, 'v=DMARC1'))) {
-            $labels = explode('.', $domain);
-            for ($i = 1; $i <= count($labels) - 2; $i++) {
-                $parent = implode('.', array_slice($labels, $i));
-                $parentHost = '_dmarc.' . $parent;
-                $parentRecs = $this->getTxtValuesForHost($parentHost, $localZone);
-                if (!empty(self::filterPrefix($parentRecs, 'v=DMARC1'))) {
-                    $records = $parentRecs;
-                    $inheritedFrom = $parentHost;
-                    break;
+    /**
+     * Evaluates DMARC compliance per BIMI Group guidelines:
+     * Checks both the exact domain's _dmarc record AND the organizational domain's _dmarc record.
+     */
+    public function inspectDmarc(string $domain, ?array $localZone = null, string $lang = 'tr', bool $includePublicDns = true): array
+    {
+        $domain = strtolower(rtrim(trim($domain), '.'));
+        $checkedHost = '_dmarc.' . $domain;
+        $orgDomain = self::resolveOrganizationalDomain($domain, $localZone);
+        $isSubdomain = ($orgDomain !== $domain);
+
+        $domainRecords = self::filterPrefix($this->getTxtValuesForHost($checkedHost, $localZone, $includePublicDns), 'v=DMARC1');
+        $orgHost = '_dmarc.' . $orgDomain;
+        $orgRecords = $isSubdomain
+            ? self::filterPrefix($this->getTxtValuesForHost($orgHost, $localZone, $includePublicDns), 'v=DMARC1')
+            : $domainRecords;
+
+        $reasons = [];
+        $parsedDomain = null;
+        $parsedOrg = null;
+
+        if (!empty($domainRecords)) {
+            if (count($domainRecords) > 1) {
+                $reasons[] = $lang === 'en'
+                    ? 'Multiple v=DMARC1 TXT records exist at ' . $checkedHost . ' (' . count($domainRecords) . ').'
+                    : $checkedHost . ' adresinde birden fazla v=DMARC1 TXT kaydı var (' . count($domainRecords) . ' adet).';
+            }
+            $parsedDomain = self::parseDmarcTags($domainRecords[0]);
+        }
+
+        if ($isSubdomain) {
+            if (empty($orgRecords)) {
+                $reasons[] = $lang === 'en'
+                    ? 'Organizational domain DMARC record (' . $orgHost . ') is missing. BIMI requires enforcement on both the organizational domain and sending subdomain.'
+                    : 'Üst (organizasyon) alan adı DMARC kaydı (' . $orgHost . ') bulunamadı. BIMI için hem üst alan adında hem gönderen alt alan adında enforcement politikası gerekir.';
+            } else {
+                if (count($orgRecords) > 1) {
+                    $reasons[] = $lang === 'en'
+                        ? 'Multiple v=DMARC1 TXT records exist at organizational domain ' . $orgHost . '.'
+                        : 'Üst alan adı ' . $orgHost . ' üzerinde birden fazla v=DMARC1 kaydı bulunuyor.';
                 }
+                $parsedOrg = self::parseDmarcTags($orgRecords[0]);
+                if (!in_array($parsedOrg['p'], ['quarantine', 'reject'], true)) {
+                    $reasons[] = $lang === 'en'
+                        ? 'Organizational domain (' . $orgHost . ') policy is p=' . ($parsedOrg['p'] ?: 'missing') . '; BIMI requires p=quarantine or p=reject at the organizational domain.'
+                        : 'Üst alan adı (' . $orgHost . ') politikası p=' . ($parsedOrg['p'] ?: 'eksik') . '; BIMI için üst alan adında da p=quarantine veya p=reject zorunludur.';
+                }
+                if ($parsedOrg['pct'] !== 100) {
+                    $reasons[] = $lang === 'en'
+                        ? 'Organizational domain (' . $orgHost . ') has pct=' . $parsedOrg['pct'] . '; BIMI requires pct=100.'
+                        : 'Üst alan adı (' . $orgHost . ') pct=' . $parsedOrg['pct'] . ' değerine sahip; BIMI için pct=100 zorunludur.';
+                }
+                if (empty($domainRecords) && $parsedOrg['sp'] === 'none') {
+                    $reasons[] = $lang === 'en'
+                        ? 'Subdomain inherits sp=none from ' . $orgHost . '; BIMI requires quarantine or reject enforcement.'
+                        : 'Alt alan adı ' . $orgHost . ' kaydından sp=none devralıyor; BIMI için quarantine veya reject gerekir.';
+                }
+            }
+        } elseif (empty($domainRecords)) {
+            $reasons[] = $lang === 'en'
+                ? 'No DMARC TXT record was found at ' . $checkedHost . '. BIMI requires p=quarantine or p=reject and pct=100.'
+                : $checkedHost . ' adresinde DMARC TXT kaydı bulunamadı. BIMI için p=quarantine veya p=reject ve pct=100 içeren geçerli bir DMARC kaydı zorunludur.';
+        }
+
+        if ($parsedDomain !== null) {
+            if ($parsedDomain['p'] === '') {
+                $reasons[] = $lang === 'en'
+                    ? 'DMARC record at ' . $checkedHost . ' is missing the mandatory p= tag.'
+                    : $checkedHost . ' DMARC kaydında zorunlu p= etiketi eksik.';
+            } elseif (!in_array($parsedDomain['p'], ['quarantine', 'reject'], true)) {
+                $reasons[] = $lang === 'en'
+                    ? 'Policy at ' . $checkedHost . ' is p=' . $parsedDomain['p'] . ' (monitoring only). BIMI requires p=quarantine or p=reject.'
+                    : $checkedHost . ' politikası p=' . $parsedDomain['p'] . ' (yalnızca izleme). BIMI için p=quarantine veya p=reject gerekir.';
+            }
+            if ($parsedDomain['pct'] !== 100) {
+                $reasons[] = $lang === 'en'
+                    ? 'Percentage at ' . $checkedHost . ' is pct=' . $parsedDomain['pct'] . '; BIMI requires pct=100.'
+                    : $checkedHost . ' üzerinde pct=' . $parsedDomain['pct'] . '; BIMI için pct=100 (%100 uygulama) gereklidir.';
             }
         }
 
-        $dmarcRecords = self::filterPrefix($records, 'v=DMARC1');
-        if (empty($dmarcRecords)) {
-            $reason = $lang === 'en'
-                ? 'No DMARC TXT record was found at ' . $checkedHost . '. BIMI requires a valid DMARC record with p=quarantine or p=reject and pct=100.'
-                : $checkedHost . ' adresinde DMARC TXT kaydı bulunamadı. BIMI için p=quarantine veya p=reject ve pct=100 içeren geçerli bir DMARC kaydı zorunludur.';
-            return [
-                'ok' => false,
-                'status' => 'missing',
-                'host' => $checkedHost,
-                'inherited_from' => '',
-                'record' => '',
-                'policy' => '',
-                'effective_policy' => '',
-                'pct' => null,
-                'reasons' => [$reason],
-            ];
+        $effective = $parsedDomain ?? $parsedOrg;
+        $effectivePolicy = 'none';
+        if ($parsedDomain !== null) {
+            $effectivePolicy = $parsedDomain['p'] ?: 'unknown';
+        } elseif ($parsedOrg !== null) {
+            $effectivePolicy = ($parsedOrg['sp'] !== '') ? $parsedOrg['sp'] : ($parsedOrg['p'] ?: 'unknown');
         }
 
-        $reasons = [];
-        if (count($dmarcRecords) > 1) {
-            $reasons[] = $lang === 'en'
-                ? 'Multiple v=DMARC1 TXT records exist (' . count($dmarcRecords) . '). Per RFC 7489, multiple DMARC records invalidate DMARC evaluation.'
-                : 'Birden fazla v=DMARC1 TXT kaydı bulundu (' . count($dmarcRecords) . ' adet). RFC 7489 gereği birden fazla DMARC kaydı doğrulamayı geçersiz kılar.';
-        }
+        $status = (empty($domainRecords) && empty($orgRecords)) ? 'missing' : (empty($reasons) ? 'ok' : 'warning');
+        return [
+            'ok' => empty($reasons),
+            'status' => $status,
+            'host' => $checkedHost,
+            'org_domain' => $orgDomain,
+            'org_host' => $orgHost,
+            'org_record' => $orgRecords[0] ?? '',
+            'inherited_from' => (empty($domainRecords) && !empty($orgRecords)) ? $orgHost : '',
+            'record' => $domainRecords[0] ?? ($orgRecords[0] ?? ''),
+            'policy' => $effective ? ($effective['p'] ?: 'unknown') : 'missing',
+            'effective_policy' => $effectivePolicy,
+            'pct' => $effective ? $effective['pct'] : null,
+            'reasons' => array_values(array_unique($reasons)),
+        ];
+    }
 
-        $txt = $dmarcRecords[0];
+    private static function parseDmarcTags(string $txt): array
+    {
         $p = '';
         $sp = '';
         $pct = 100;
@@ -149,47 +228,12 @@ class DnsInspector
         if (preg_match('/(?:^|;)\s*pct\s*=\s*(\d+)/i', $txt, $pctm)) {
             $pct = (int)$pctm[1];
         }
-
-        $effectivePolicy = ($inheritedFrom !== '' && $sp !== '') ? $sp : $p;
-        if ($p === '') {
-            $reasons[] = $lang === 'en'
-                ? 'DMARC record is missing the mandatory p= policy tag.'
-                : 'DMARC kaydında zorunlu p= politika etiketi eksik.';
-        } elseif (!in_array($effectivePolicy, ['quarantine', 'reject'], true)) {
-            if ($inheritedFrom !== '' && $sp === 'none') {
-                $reasons[] = $lang === 'en'
-                    ? 'Inherited DMARC record uses sp=none for subdomains; BIMI requires quarantine or reject enforcement.'
-                    : 'Üst domain DMARC kaydı alt alan adları için sp=none kullanıyor; BIMI için quarantine veya reject gerekir.';
-            } else {
-                $reasons[] = $lang === 'en'
-                    ? 'Current policy is p=' . $effectivePolicy . ' (monitoring only). BIMI requires p=quarantine or p=reject.'
-                    : 'Mevcut politika p=' . $effectivePolicy . ' (yalnızca izleme). BIMI logosunun gösterilmesi için p=quarantine veya p=reject gerekir.';
-            }
-        }
-
-        if ($pct !== 100) {
-            $reasons[] = $lang === 'en'
-                ? 'Current percentage is pct=' . $pct . '. BIMI requires pct=100 (100% enforcement).'
-                : 'Mevcut kapsam pct=' . $pct . '. BIMI için pct=100 (%100 uygulama) gereklidir.';
-        }
-
-        $ok = empty($reasons);
-        return [
-            'ok' => $ok,
-            'status' => $ok ? 'ok' : 'warning',
-            'host' => $checkedHost,
-            'inherited_from' => $inheritedFrom,
-            'record' => $txt,
-            'policy' => $p !== '' ? $p : 'unknown',
-            'effective_policy' => $effectivePolicy !== '' ? $effectivePolicy : 'unknown',
-            'pct' => $pct,
-            'reasons' => $reasons,
-        ];
+        return ['p' => $p, 'sp' => $sp, 'pct' => $pct];
     }
 
-    public function inspectSpf(string $domain, ?array $localZone = null, string $lang = 'tr'): array
+    public function inspectSpf(string $domain, ?array $localZone = null, string $lang = 'tr', bool $includePublicDns = true): array
     {
-        $records = $this->getTxtValuesForHost($domain, $localZone);
+        $records = $this->getTxtValuesForHost($domain, $localZone, $includePublicDns);
         $spf = self::filterPrefix($records, 'v=spf1');
         if (empty($spf)) {
             return [
@@ -214,11 +258,9 @@ class DnsInspector
         ];
     }
 
-    public function inspectDkim(string $domain, ?array $localZone = null, string $lang = 'tr'): array
+    public function inspectDkim(string $domain, ?array $localZone = null, string $lang = 'tr', bool $includePublicDns = true): array
     {
         $foundSelectors = [];
-
-        // Check local zone records first for any *._domainkey.<domain>
         if (is_array($localZone) && !empty($localZone['ok']) && is_array($localZone['records'])) {
             $suffix = '._domainkey.' . $domain;
             foreach ($localZone['records'] as $rec) {
@@ -235,12 +277,10 @@ class DnsInspector
             }
         }
 
-        // Probe standard selectors on public DNS if none found locally
-        if (empty($foundSelectors)) {
+        if (empty($foundSelectors) && $includePublicDns) {
             foreach (['default', 'dkim', 'google', 'selector1', 'selector2', 'k1', 'mail', 's1'] as $sel) {
                 $host = $sel . '._domainkey.' . $domain;
-                $txts = $this->queryPublicTxt($host);
-                foreach ($txts as $t) {
+                foreach ($this->queryPublicTxt($host) as $t) {
                     if (stripos($t, 'v=DKIM1') !== false || stripos($t, 'p=') !== false) {
                         $foundSelectors[$sel] = $host;
                         break;
@@ -268,47 +308,55 @@ class DnsInspector
         ];
     }
 
-    public function inspectBimi(string $domain, string $selector = 'default', ?array $localZone = null): array
+    public function inspectBimi(string $domain, string $selector = 'default', ?array $localZone = null, bool $includePublicDns = true): array
     {
         $host = $selector . '._bimi.' . $domain;
-        $localTxt = null;
+        $localMatches = [];
         $localTtl = null;
         if (is_array($localZone) && !empty($localZone['ok']) && is_array($localZone['records'])) {
             foreach ($localZone['records'] as $rec) {
                 if (($rec['record_type'] ?? '') === 'TXT' && ($rec['fqdn'] ?? '') === $host) {
                     $parsed = DnsZoneHelper::parseBimiTxt((string)$rec['value']);
                     if ($parsed !== null) {
-                        $localTxt = $parsed;
-                        $localTtl = (int)($rec['ttl'] ?? 3600);
-                        break;
+                        $localMatches[] = $parsed;
+                        if ($localTtl === null) {
+                            $localTtl = (int)($rec['ttl'] ?? 3600);
+                        }
                     }
                 }
             }
         }
 
-        $publicTxt = null;
-        foreach ($this->queryPublicTxt($host) as $val) {
-            $parsed = DnsZoneHelper::parseBimiTxt($val);
-            if ($parsed !== null) {
-                $publicTxt = $parsed;
-                break;
+        $publicMatches = [];
+        if ($includePublicDns) {
+            foreach ($this->queryPublicTxt($host) as $val) {
+                $parsed = DnsZoneHelper::parseBimiTxt($val);
+                if ($parsed !== null) {
+                    $publicMatches[] = $parsed;
+                }
             }
         }
 
+        $localTxt = $localMatches[0] ?? null;
+        $publicTxt = $publicMatches[0] ?? null;
         $inSync = ($localTxt !== null && $publicTxt !== null && $localTxt['raw'] === $publicTxt['raw']);
+
         return [
             'host' => $host,
             'local' => $localTxt,
+            'local_count' => count($localMatches),
             'local_ttl' => $localTtl,
             'public' => $publicTxt,
+            'public_count' => count($publicMatches),
             'in_sync' => $inSync,
+            'has_duplicates' => (count($localMatches) > 1 || count($publicMatches) > 1),
         ];
     }
 
-    public function inspectNameservers(string $domain, ?array $localZone = null): array
+    public function inspectNameservers(string $domain, ?array $localZone = null, bool $includePublicDns = true): array
     {
-        $zone = (is_array($localZone) && !empty($localZone['zone'])) ? (string)$localZone['zone'] : $domain;
-        $publicNs = $this->queryPublicNs($zone);
+        $zone = (is_array($localZone) && !empty($localZone['zone'])) ? (string)$localZone['zone'] : self::resolveOrganizationalDomain($domain, $localZone);
+        $publicNs = $includePublicDns ? $this->queryPublicNs($zone) : [];
         $localNs = [];
         if (is_array($localZone) && !empty($localZone['ok']) && is_array($localZone['records'])) {
             foreach ($localZone['records'] as $rec) {
@@ -365,15 +413,15 @@ class DnsInspector
     }
 
     /**
-     * Prefers public DNS for live verification, falls back to local zone records.
-     *
      * @return array<int, string>
      */
-    private function getTxtValuesForHost(string $host, ?array $localZone): array
+    private function getTxtValuesForHost(string $host, ?array $localZone, bool $includePublicDns): array
     {
-        $public = $this->queryPublicTxt($host);
-        if (!empty($public)) {
-            return $public;
+        if ($includePublicDns) {
+            $public = $this->queryPublicTxt($host);
+            if (!empty($public)) {
+                return $public;
+            }
         }
         $local = [];
         if (is_array($localZone) && !empty($localZone['ok']) && is_array($localZone['records'])) {

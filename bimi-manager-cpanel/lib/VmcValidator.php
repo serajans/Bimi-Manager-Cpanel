@@ -2,11 +2,17 @@
 declare(strict_types=1);
 
 /**
- * Fetches and inspects BIMI VMC/CMC PEM certificates using OpenSSL.
+ * Fetches and strictly verifies BIMI VMC/CMC PEM certificates via OpenSSL:
+ * - Requires valid PEM X.509 certificate(s)
+ * - Requires non-expired validity dates
+ * - Requires SAN DNS match for target domain
+ * - Requires BIMI EKU OID (1.3.6.1.5.5.7.3.31)
+ * - Requires PKIX Logotype extension (1.3.6.1.5.5.7.1.12)
+ * - Verifies cryptographic signature chain against trusted CA / MVA roots
  */
 class VmcValidator
 {
-    public static function validateUrl(string $url, string $domain, string $lang = 'tr'): array
+    public static function validateUrl(string $url, string $domain, string $lang = 'tr', ?array $caBundlePaths = null): array
     {
         $url = trim($url);
         if ($url === '') {
@@ -43,16 +49,19 @@ class VmcValidator
             ];
         }
 
-        return self::validatePemContent($resp['body'], $domain, $lang);
+        return self::validatePemContent($resp['body'], $domain, $lang, $caBundlePaths);
     }
 
-    public static function validatePemContent(string $pem, string $domain, string $lang = 'tr'): array
+    /**
+     * @param array<int, string>|null $caBundlePaths Optional explicit CA bundle file paths for trust verification
+     */
+    public static function validatePemContent(string $pem, string $domain, string $lang = 'tr', ?array $caBundlePaths = null): array
     {
         $errors = [];
         $warnings = [];
         $domain = strtolower(rtrim(trim($domain), '.'));
 
-        if (!function_exists('openssl_x509_parse')) {
+        if (!function_exists('openssl_x509_parse') || !function_exists('openssl_x509_read')) {
             return [
                 'ok' => false,
                 'status' => 'error',
@@ -70,7 +79,8 @@ class VmcValidator
             return ['ok' => false, 'status' => 'error', 'errors' => $errors, 'warnings' => $warnings, 'cert' => null];
         }
 
-        $leafPem = $matches[0][0];
+        $chainPems = $matches[0];
+        $leafPem = $chainPems[0];
         $parsed = @openssl_x509_parse($leafPem, false);
         if (!is_array($parsed)) {
             $errors[] = $lang === 'en' ? 'Failed to parse X.509 certificate.' : 'X.509 sertifikası ayrıştırılamadı.';
@@ -93,6 +103,7 @@ class VmcValidator
                 : 'Sertifikanın bitmesine ' . $daysRemaining . ' gün kaldı.';
         }
 
+        // SAN domain match (mandatory)
         $extensions = is_array($parsed['extensions'] ?? null) ? $parsed['extensions'] : [];
         $sanRaw = (string)($extensions['subjectAltName'] ?? '');
         $sanDomains = [];
@@ -107,9 +118,9 @@ class VmcValidator
 
         if ($domain !== '') {
             if (empty($sanDomains)) {
-                $warnings[] = $lang === 'en'
-                    ? 'No DNS Subject Alternative Name (SAN) found on certificate.'
-                    : 'Sertifikada DNS SAN (Subject Alternative Name) alanı görülmedi.';
+                $errors[] = $lang === 'en'
+                    ? 'Certificate is missing DNS Subject Alternative Name (SAN).'
+                    : 'Sertifikada DNS SAN (Subject Alternative Name) alanı bulunamadı.';
             } elseif (!self::domainMatchesSan($domain, $sanDomains)) {
                 $errors[] = $lang === 'en'
                     ? 'Certificate SAN (' . implode(', ', $sanDomains) . ') does not match domain ' . $domain . '.'
@@ -117,16 +128,17 @@ class VmcValidator
             }
         }
 
-        // Check BIMI EKU (1.3.6.1.5.5.7.3.31) & Logotype extension (1.3.6.1.5.5.7.1.12)
+        // BIMI EKU OID (1.3.6.1.5.5.7.3.31) - mandatory per BIMI VMC/CMC spec
         $eku = (string)($extensions['extendedKeyUsage'] ?? '');
         $hasBimiEku = stripos($eku, '1.3.6.1.5.5.7.3.31') !== false
             || stripos($eku, 'Brand Indicator for Message Identification') !== false;
         if (!$hasBimiEku) {
-            $warnings[] = $lang === 'en'
-                ? 'BIMI EKU OID (1.3.6.1.5.5.7.3.31) was not explicitly detected in Extended Key Usage.'
-                : 'Extended Key Usage içinde BIMI EKU OID (1.3.6.1.5.5.7.3.31) açıkça görülmedi.';
+            $errors[] = $lang === 'en'
+                ? 'Missing required BIMI Extended Key Usage OID (1.3.6.1.5.5.7.3.31). This is not a valid VMC/CMC.'
+                : 'Zorunlu BIMI Extended Key Usage OID (1.3.6.1.5.5.7.3.31) bulunamadı. Geçerli bir VMC/CMC sertifikası değil.';
         }
 
+        // PKIX Logotype extension (1.3.6.1.5.5.7.1.12) - mandatory per BIMI VMC/CMC spec
         $hasLogotype = false;
         foreach ($extensions as $extKey => $_extVal) {
             if (strpos((string)$extKey, '1.3.6.1.5.5.7.1.12') !== false || stripos((string)$extKey, 'logotype') !== false) {
@@ -135,12 +147,15 @@ class VmcValidator
             }
         }
         if (!$hasLogotype) {
-            $warnings[] = $lang === 'en'
-                ? 'PKIX Logotype extension (1.3.6.1.5.5.7.1.12) was not detected; confirm this is a valid VMC/CMC.'
-                : 'PKIX Logotype uzantısı (1.3.6.1.5.5.7.1.12) görülmedi; geçerli bir VMC/CMC olduğunu doğrulayın.';
+            $errors[] = $lang === 'en'
+                ? 'Missing required PKIX Logotype extension (1.3.6.1.5.5.7.1.12).'
+                : 'Zorunlu PKIX Logotype uzantısı (1.3.6.1.5.5.7.1.12) bulunamadı.';
         }
 
-        // Detect Mark Type (VMC vs CMC) from subject or extensions
+        // Cryptographic signature & trusted CA chain verification
+        $chainVerified = self::verifyTrustChain($chainPems, $caBundlePaths, $errors, $warnings, $lang);
+
+        // Detect Mark Type (VMC vs CMC)
         $markType = 'VMC/CMC';
         $flatJson = json_encode($parsed) ?: '';
         if (stripos($flatJson, 'Prior Use') !== false || stripos($flatJson, 'Common Mark') !== false) {
@@ -155,10 +170,11 @@ class VmcValidator
         return [
             'ok' => empty($errors),
             'status' => empty($errors) ? 'ok' : 'error',
-            'errors' => $errors,
-            'warnings' => $warnings,
+            'errors' => array_values(array_unique($errors)),
+            'warnings' => array_values(array_unique($warnings)),
             'cert' => [
-                'chain_count' => count($matches[0]),
+                'chain_count' => count($chainPems),
+                'chain_verified' => $chainVerified,
                 'subject_cn' => (string)($subject['commonName'] ?? $subject['CN'] ?? ''),
                 'subject_o' => (string)($subject['organizationName'] ?? $subject['O'] ?? ''),
                 'issuer_o' => (string)($issuer['organizationName'] ?? $issuer['O'] ?? $issuer['commonName'] ?? $issuer['CN'] ?? ''),
@@ -171,6 +187,106 @@ class VmcValidator
                 'mark_type' => $markType,
             ],
         ];
+    }
+
+    private static function verifyTrustChain(array $chainPems, ?array $caBundlePaths, array &$errors, array &$warnings, string $lang): bool
+    {
+        $leaf = @openssl_x509_read($chainPems[0]);
+        if ($leaf === false) {
+            $errors[] = $lang === 'en' ? 'Could not load leaf certificate resource.' : 'Yaprak sertifika yüklenemedi.';
+            return false;
+        }
+
+        // Reject self-signed leaf certificates outright
+        if (function_exists('openssl_x509_verify')) {
+            $leafPub = @openssl_pkey_get_public($leaf);
+            if ($leafPub !== false && @openssl_x509_verify($leaf, $leafPub) === 1) {
+                $errors[] = $lang === 'en'
+                    ? 'Self-signed certificate rejected; BIMI requires a CA-issued VMC/CMC.'
+                    : 'Kendinden imzalı (self-signed) sertifika reddedildi; BIMI için yetkili CA tarafından imzalanmış VMC/CMC gerekir.';
+                return false;
+            }
+        }
+
+        // Verify consecutive intermediate links inside PEM bundle if present
+        if (count($chainPems) > 1 && function_exists('openssl_x509_verify')) {
+            for ($i = 0; $i < count($chainPems) - 1; $i++) {
+                $child = @openssl_x509_read($chainPems[$i]);
+                $parent = @openssl_x509_read($chainPems[$i + 1]);
+                $parentPub = $parent !== false ? @openssl_pkey_get_public($parent) : false;
+                if ($child === false || $parent === false || $parentPub === false || @openssl_x509_verify($child, $parentPub) !== 1) {
+                    $errors[] = $lang === 'en'
+                        ? 'Certificate intermediate chain signature check failed at link #' . ($i + 1) . '.'
+                        : 'Sertifika ara zincir imza doğrulaması #' . ($i + 1) . ' adımında başarısız oldu.';
+                    return false;
+                }
+            }
+        }
+
+        $caFiles = self::discoverCaBundles($caBundlePaths);
+        if (empty($caFiles)) {
+            $errors[] = $lang === 'en'
+                ? 'No trusted CA root bundle found on system; certificate trust chain could not be verified.'
+                : 'Sistemde güvenilir CA kök sertifika paketi bulunamadı; sertifika güven zinciri doğrulanamadı.';
+            return false;
+        }
+
+        $untrustedTemp = null;
+        if (count($chainPems) > 1) {
+            $intermediates = implode("\n", array_slice($chainPems, 1)) . "\n";
+            $tmp = @tempnam(sys_get_temp_dir(), 'bimi_chain_');
+            if (is_string($tmp) && @file_put_contents($tmp, $intermediates) !== false) {
+                $untrustedTemp = $tmp;
+            }
+        }
+
+        $purposeOk = false;
+        if ($untrustedTemp !== null) {
+            $res = @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $caFiles, $untrustedTemp);
+            @unlink($untrustedTemp);
+            $purposeOk = ($res === true || $res === 1);
+        } else {
+            $res = @openssl_x509_checkpurpose($leaf, X509_PURPOSE_ANY, $caFiles);
+            $purposeOk = ($res === true || $res === 1);
+        }
+
+        if (!$purposeOk) {
+            $errors[] = $lang === 'en'
+                ? 'Certificate trust chain verification against trusted CA roots failed (untrusted or incomplete chain).'
+                : 'Sertifika güven zinciri güvenilir CA köklerine karşı doğrulanamadı (güvensiz veya eksik ara zincir).';
+            return false;
+        }
+
+        $warnings[] = $lang === 'en'
+            ? 'Note: Chain verified against system/configured CA roots; confirm issuer is an authorized BIMI Mark Verifying Authority (MVA).'
+            : 'Not: Zincir sistemdeki/yapılandırılmış CA kökleriyle doğrulandı; sertifika sağlayıcısının yetkili bir BIMI MVA (DigiCert, Entrust vb.) olduğunu doğrulayın.';
+        return true;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private static function discoverCaBundles(?array $override = null): array
+    {
+        if ($override !== null) {
+            return array_values(array_filter($override, static function (string $p): bool {
+                return is_file($p) && is_readable($p);
+            }));
+        }
+        $candidates = [
+            '/var/cpanel/bimi_manager/vmc-roots.pem',
+            '/etc/pki/tls/certs/ca-bundle.crt',
+            '/etc/ssl/certs/ca-bundle.crt',
+            '/etc/ssl/certs/ca-certificates.crt',
+            '/etc/ssl/cert.pem',
+        ];
+        $found = [];
+        foreach ($candidates as $path) {
+            if (is_file($path) && is_readable($path)) {
+                $found[] = $path;
+            }
+        }
+        return $found;
     }
 
     private static function domainMatchesSan(string $domain, array $sanDomains): bool

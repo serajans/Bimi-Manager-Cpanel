@@ -60,6 +60,7 @@ class SvgTinyPsValidator
         $warnings = [];
         $info = [
             'bytes' => strlen($svg),
+            'sha256' => hash('sha256', $svg),
             'version' => '',
             'baseProfile' => '',
             'viewBox' => '',

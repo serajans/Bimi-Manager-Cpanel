@@ -4,3 +4,5 @@ desktop.ini
 *.log
 .vscode/
 .idea/
+tests/.tmp_*/
+
