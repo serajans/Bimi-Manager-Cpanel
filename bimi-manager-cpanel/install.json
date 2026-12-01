@@ -1,0 +1,14 @@
+[
+  {
+    "icon": "bimi_manager.svg",
+    "group_id": "email",
+    "order": 950,
+    "name": "BIMI Manager",
+    "type": "link",
+    "id": "bimi_manager",
+    "uri": "bimi_manager/index.live.php",
+    "featuremanager": 1,
+    "feature": "bimi_manager",
+    "description": "Manage BIMI SVG Tiny-PS logos, VMC/CMC certificates, and BIMI DNS TXT records"
+  }
+]
