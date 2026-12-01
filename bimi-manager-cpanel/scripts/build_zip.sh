@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_ZIP="${1:-$(dirname "${ROOT_DIR}")/bimi-manager-cpanel-v1.1.1.zip}"
+OUT_ZIP="${1:-$(dirname "${ROOT_DIR}")/bimi-manager-cpanel-v1.1.2.zip}"
 
 cd "$(dirname "${ROOT_DIR}")"
 rm -f -- "${OUT_ZIP}" "${OUT_ZIP}.sha256"

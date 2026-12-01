@@ -177,6 +177,7 @@ $cp = new CpanelAdapter($mockCpanel);
 $cpDomains = $cp->listDomains();
 $cpDomains2 = $cp->listDomains();
 t_assert(count($cpDomains) === 2 && $cpDomains[0]['domain'] === 'alice.com' && $mockCpanel->domainsDataCalls === 1, 'CpanelAdapter unwraps cpanelresult, lists domains, and caches listDomains()');
+t_assert($cp->getHomeDir() === sys_get_temp_dir(), 'CpanelAdapter caches account home directory from loadUserInfo()');
 $denied = $cp->upsertBimiTxtRecord('bob.org', 'default', 'v=BIMI1; l=https://bob.org/a.svg; a=');
 t_assert(!$denied['ok'], 'CpanelAdapter rejects domain outside user account');
 $createSub = $cp->upsertBimiTxtRecord('mail.alice.com', 'default', 'v=BIMI1; l=https://mail.alice.com/logo.svg; a=');
@@ -186,6 +187,14 @@ $updateSub = $cp->upsertBimiTxtRecord('mail.alice.com', 'default', 'v=BIMI1; l=h
 t_assert($updateSub['ok'] && $updateSub['action'] === 'updated', 'CpanelAdapter updates existing BIMI TXT via mass_edit_zone');
 $saveSvg = $cp->saveLogoFile('alice.com', '../.well-known/bimi', '../evil.svg', '<svg/>');
 t_assert($saveSvg['ok'] && $saveSvg['url'] === 'https://alice.com/.well-known/bimi/evil.svg', 'CpanelAdapter sanitizes traversal in directory and filename');
+
+// API2 missing event.result must fail closed
+$mockCpanel->api2MissingEvent = true;
+$refCallApi2 = new ReflectionMethod(CpanelAdapter::class, 'callApi2');
+$refCallApi2->setAccessible(true);
+$api2MissingRes = $refCallApi2->invoke($cp, 'Fileman', 'mkdir', []);
+$mockCpanel->api2MissingEvent = false;
+t_assert(!$api2MissingRes['ok'], 'CpanelAdapter::callApi2 fails closed when event.result is missing');
 
 // Symlink protection test for bimi_save_docroot_svg()
 $symWorkDir = dirname(__DIR__) . '/tests/.tmp_sym_' . uniqid();
@@ -442,6 +451,14 @@ try {
     $csrfFailedClosed = true;
 }
 t_assert($csrfFailedClosed && !bimi_verify_csrf($brokenStore, 'cpanel:alice', $tok), 'CSRF fails closed when secure secret cannot be stored');
+
+$badHomeRejected = false;
+try {
+    SettingsStore::forCpanelUser($testWorkDir . '/missing_home_dir');
+} catch (RuntimeException $e) {
+    $badHomeRejected = true;
+}
+t_assert($badHomeRejected, 'SettingsStore::forCpanelUser rejects missing home dir instead of using /tmp');
 
 // 11. UiRenderer end-to-end (cPanel + WHM pagination >150 domains)
 $_SERVER['REQUEST_METHOD'] = 'GET';

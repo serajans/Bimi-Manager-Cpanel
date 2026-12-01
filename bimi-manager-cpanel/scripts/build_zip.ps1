@@ -1,5 +1,5 @@
 param(
-    [string]$OutZip = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "bimi-manager-cpanel-v1.1.1.zip")
+    [string]$OutZip = (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "bimi-manager-cpanel-v1.1.2.zip")
 )
 $ErrorActionPreference = "Stop"
 $pluginDir = Split-Path -Parent $PSScriptRoot

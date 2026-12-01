@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-define('BIMI_MANAGER_VERSION', '1.1.1');
+define('BIMI_MANAGER_VERSION', '1.1.2');
 
 require_once __DIR__ . '/i18n.php';
 require_once __DIR__ . '/SettingsStore.php';

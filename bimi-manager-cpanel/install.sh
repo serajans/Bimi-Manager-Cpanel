@@ -54,14 +54,16 @@ tar -czf "${STORE_DIR}/bimi_manager.tar.gz" -C "${STAGE_DIR}" .
 chmod 0644 "${STORE_DIR}/bimi_manager.tar.gz"
 
 echo "==> [3/6] cPanel Jupiter arayuzu kuruluyor..."
-mkdir -p "${CPANEL_BASE}/icons" "${PLUGIN_DIR}/lib"
+mkdir -p "${CPANEL_BASE}/icons" "${PLUGIN_DIR}"
 cp -f "${PKG_DIR}/cpanel/index.live.php" "${PLUGIN_DIR}/index.live.php"
-cp -a "${PKG_DIR}/lib/." "${PLUGIN_DIR}/lib/"
+rm -rf -- "${PLUGIN_DIR}/lib"
+mkdir -p "${PLUGIN_DIR}/lib"
+cp -R "${PKG_DIR}/lib/." "${PLUGIN_DIR}/lib/"
 cp -f "${PKG_DIR}/bimi_manager.svg" "${CPANEL_BASE}/icons/bimi_manager.svg"
 cp -f "${PKG_DIR}/bimi_manager.png" "${CPANEL_BASE}/icons/bimi_manager.png"
 chown -R root:root "${PLUGIN_DIR}" "${CPANEL_BASE}/icons/bimi_manager.svg" "${CPANEL_BASE}/icons/bimi_manager.png"
-find "${PLUGIN_DIR}" -type d -exec chmod 0755 {} \;
-find "${PLUGIN_DIR}" -type f -exec chmod 0644 {} \;
+find "${PLUGIN_DIR}" -type d -exec chmod 0755 {} +
+find "${PLUGIN_DIR}" -type f -exec chmod 0644 {} +
 chmod 0644 "${CPANEL_BASE}/icons/bimi_manager.svg" "${CPANEL_BASE}/icons/bimi_manager.png"
 
 "${INSTALLER}" "${STORE_DIR}/bimi_manager.tar.gz" --theme=jupiter
@@ -79,13 +81,15 @@ if ! "${CP_PHP}" "${PKG_DIR}/scripts/sync_features.php"; then
 fi
 
 echo "==> [5/6] WHM Root Eklentisi AppConfig ile kaydediliyor..."
-mkdir -p "${WHM_CGI_DIR}/lib" "${WHM_ADDON_ICONS}"
+mkdir -p "${WHM_CGI_DIR}" "${WHM_ADDON_ICONS}"
 cp -f "${PKG_DIR}/whm/index.php" "${WHM_CGI_DIR}/index.php"
-cp -a "${PKG_DIR}/lib/." "${WHM_CGI_DIR}/lib/"
+rm -rf -- "${WHM_CGI_DIR}/lib"
+mkdir -p "${WHM_CGI_DIR}/lib"
+cp -R "${PKG_DIR}/lib/." "${WHM_CGI_DIR}/lib/"
 cp -f "${PKG_DIR}/bimi_manager.png" "${WHM_ADDON_ICONS}/bimi_manager.png"
 chown -R root:root "${WHM_CGI_DIR}" "${WHM_ADDON_ICONS}/bimi_manager.png"
 chmod 0755 "${WHM_CGI_DIR}" "${WHM_CGI_DIR}/lib" "${WHM_CGI_DIR}/index.php"
-find "${WHM_CGI_DIR}/lib" -type f -exec chmod 0644 {} \;
+find "${WHM_CGI_DIR}/lib" -type f -exec chmod 0644 {} +
 chmod 0644 "${WHM_ADDON_ICONS}/bimi_manager.png"
 
 "${APPCONFIG_BIN}" "${PKG_DIR}/whm/bimi_manager.conf"

@@ -19,7 +19,10 @@ class SettingsStore
             $this->baseDir = rtrim($baseDir, '/\\');
         } else {
             $home = self::detectHomeDir();
-            $this->baseDir = $home . DIRECTORY_SEPARATOR . '.bimi_manager';
+            if ($home === '') {
+                throw new RuntimeException('Cannot resolve account home directory for SettingsStore.');
+            }
+            $this->baseDir = rtrim($home, '/\\') . DIRECTORY_SEPARATOR . '.bimi_manager';
         }
         $this->configFile = $this->baseDir . DIRECTORY_SEPARATOR . 'config.json';
         $this->secretFile = $this->baseDir . DIRECTORY_SEPARATOR . '.csrf_secret';
@@ -34,26 +37,29 @@ class SettingsStore
 
     public static function forCpanelUser(?string $homeDir = null): self
     {
-        $home = $homeDir ?: self::detectHomeDir();
+        $home = ($homeDir !== null && trim($homeDir) !== '') ? trim($homeDir) : self::detectHomeDir();
+        if ($home === '' || !is_dir($home) || is_link($home)) {
+            throw new RuntimeException('Cannot resolve valid cPanel user home directory.');
+        }
         return new self(rtrim($home, '/\\') . DIRECTORY_SEPARATOR . '.bimi_manager');
     }
 
     private static function detectHomeDir(): string
     {
-        if (!empty($_SERVER['HOME'])) {
+        if (!empty($_SERVER['HOME']) && is_dir((string)$_SERVER['HOME'])) {
             return (string)$_SERVER['HOME'];
         }
         $envHome = getenv('HOME');
-        if (is_string($envHome) && $envHome !== '') {
+        if (is_string($envHome) && $envHome !== '' && is_dir($envHome)) {
             return $envHome;
         }
         if (function_exists('posix_geteuid') && function_exists('posix_getpwuid')) {
             $info = @posix_getpwuid(posix_geteuid());
-            if (is_array($info) && !empty($info['dir'])) {
+            if (is_array($info) && !empty($info['dir']) && is_dir((string)$info['dir'])) {
                 return (string)$info['dir'];
             }
         }
-        return sys_get_temp_dir();
+        return '';
     }
 
     private function ensureDir(): bool
